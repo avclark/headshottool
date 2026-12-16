@@ -30,7 +30,10 @@ class PathsConfig:
 
 @dataclass
 class DecodeConfig:
-    hwaccel: str
+    decoder: str
+    test_seconds: float
+    test_rounds: int
+    hwaccel_min_gain: float
     hdr_peak_nits: float
 
 
@@ -43,10 +46,22 @@ class ProbeConfig:
 
 
 @dataclass
+class DetectorConfig:
+    model_url: str
+    model_sha256: str
+    input_px: int
+    min_score: float
+    nms_overlap: float
+    max_faces: int
+
+
+@dataclass
 class LandmarkerConfig:
     model_url: str
     model_sha256: str
-    max_faces: int
+    crop_margin: float
+    faces_per_crop: int
+    min_overlap: float
     min_detection_confidence: float
     min_presence_confidence: float
 
@@ -63,6 +78,7 @@ class Config:
     paths: PathsConfig
     decode: DecodeConfig
     probe: ProbeConfig
+    detector: DetectorConfig
     landmarker: LandmarkerConfig
     analysis: AnalysisConfig
     root: Path
@@ -90,6 +106,8 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     for name, cls in sections.items():
         _check_keys(path, f"key in [{name}]", set(data[name]), {f.name for f in fields(cls)})
         loaded[name] = cls(**data[name])
+    if loaded["decode"].decoder not in ("auto", "software", "videotoolbox"):
+        raise ConfigError(f"{path}: decoder must be auto, software, or videotoolbox")
     return Config(root=path.parent, **loaded)
 
 

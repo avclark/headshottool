@@ -16,19 +16,20 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .landmarks import Box, Landmarks
+
 
 @dataclass
 class FaceRecord:
-    """One face in one frame. Box is x0, y0, x1, y1 in source pixels and can run
-    past the frame edge. Angles are degrees."""
+    """One face in one frame. Box is in source pixels and can run past the frame
+    edge. Landmarks are None when a face was detected but could not be measured;
+    it is still stored, because grouping needs to know the person was there."""
 
     t: float
-    box: tuple[float, float, float, float]
-    yaw: float
-    pitch: float
-    roll: float
+    box: Box
+    score: float
     sharpness: float
-    blendshapes: list[float]  # order given by AnalysisMeta.blendshape_names
+    landmarks: Landmarks | None  # blendshape order: AnalysisMeta.blendshape_names
 
 
 @dataclass
@@ -42,11 +43,13 @@ class FrameRecord:
         faces = [
             {
                 "box": [round(v, 1) for v in f.box],
-                "pose": [round(v, 2) for v in (f.yaw, f.pitch, f.roll)],
+                "score": round(f.score, 3),
                 "sharp": round(f.sharpness, 2),
-                "bs": [round(v, 4) for v in f.blendshapes],
+                "pose": [round(v, 2) for v in (lm.yaw, lm.pitch, lm.roll)] if lm else None,
+                "bs": [round(v, 4) for v in lm.blendshapes] if lm else None,
             }
             for f in self.faces
+            for lm in [f.landmarks]
         ]
         return json.dumps({"t": round(self.t, 6), "faces": faces}, separators=(",", ":")) + "\n"
 
@@ -54,9 +57,11 @@ class FrameRecord:
     def from_line(cls, line: str | bytes) -> "FrameRecord":
         d = json.loads(line)
         t = d["t"]
-        return cls(
-            t, [FaceRecord(t, tuple(f["box"]), *f["pose"], f["sharp"], f["bs"]) for f in d["faces"]]
-        )
+        faces = []
+        for f in d["faces"]:
+            lm = Landmarks(*f["pose"], f["bs"]) if f["pose"] else None
+            faces.append(FaceRecord(t, tuple(f["box"]), f["score"], f["sharp"], lm))
+        return cls(t, faces)
 
 
 @dataclass
@@ -64,11 +69,12 @@ class AnalysisMeta:
     settings: dict
     blendshape_names: list[str] = field(default_factory=list)
     complete: bool = False
+    decoder: str = ""  # used by the most recent session
     # Totals over every session that contributed, for the speed report.
     video_s: float = 0.0
     elapsed_s: float = 0.0
     decode_wait_s: float = 0.0
-    landmark_s: float = 0.0
+    faces_s: float = 0.0
 
 
 def _digest(value) -> str:

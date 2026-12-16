@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
@@ -23,6 +24,8 @@ HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 # exactly on an interval boundary but whose timestamp was rounded down.
 _BOUNDARY_EPS = 0.001
 
+DECODERS = ("software", "videotoolbox")
+
 _SHOWINFO_PTS = re.compile(r"Parsed_showinfo.*\bpts:\s*(-?\d+)")
 
 
@@ -34,10 +37,10 @@ def missing_tools() -> list[str]:
     return [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
 
 
-def _input_args(info: "VideoInfo", cfg: DecodeConfig, seek: float) -> list[str]:
+def _input_args(info: "VideoInfo", decoder: str, seek: float) -> list[str]:
     args = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats"]
-    if cfg.hwaccel != "none":
-        args += ["-hwaccel", cfg.hwaccel]
+    if decoder == "videotoolbox":
+        args += ["-hwaccel", "videotoolbox"]
     if seek > 0:
         args += ["-ss", f"{seek:.6f}"]
     return args + ["-i", info.path, "-map", "0:v:0", "-an", "-sn", "-dn"]
@@ -58,9 +61,9 @@ def _to_rgb(info: "VideoInfo", cfg: DecodeConfig, width: int, height: int) -> st
     return f"scale={width}:{height}:flags=area{matrix},format=rgb24"
 
 
-def read_frame(info: "VideoInfo", cfg: DecodeConfig, t: float) -> np.ndarray | None:
+def read_frame(info: "VideoInfo", cfg: DecodeConfig, decoder: str, t: float) -> np.ndarray | None:
     """One full-resolution RGB frame at or just after t. None if there is none."""
-    cmd = _input_args(info, cfg, t) + [
+    cmd = _input_args(info, decoder, t) + [
         "-loglevel", "error",
         "-vf", _to_rgb(info, cfg, info.width, info.height),
         "-frames:v", "1", "-f", "rawvideo", "pipe:1",
@@ -74,6 +77,38 @@ def read_frame(info: "VideoInfo", cfg: DecodeConfig, t: float) -> np.ndarray | N
     return np.frombuffer(out.stdout, np.uint8, size).reshape(info.height, info.width, 3)
 
 
+def time_decoders(
+    info: "VideoInfo", cfg: DecodeConfig, fps: float, width: int, height: int
+) -> dict[str, float]:
+    """Seconds each decoder needs for a stretch from the middle of the file, with
+    the same sampling and scaling as the analysis pass. A decoder that fails is
+    left out."""
+    length = min(cfg.test_seconds, info.duration / 2)
+    select = f"select='isnan(prev_selected_t)+gt(floor(t*{fps}),floor(prev_selected_t*{fps}))'"
+    best: dict[str, float] = {}
+    # Alternating rounds, so neither decoder alone profits from the file having
+    # just been read from disk by the other.
+    for _ in range(cfg.test_rounds):
+        for decoder in DECODERS:
+            cmd = _input_args(info, decoder, info.duration / 2)
+            cmd[cmd.index("-i"):cmd.index("-i")] = ["-t", f"{length:.3f}"]
+            cmd += ["-loglevel", "error", "-vf", f"{select},{_to_rgb(info, cfg, width, height)}",
+                    "-fps_mode", "passthrough", "-f", "null", "-"]  # fmt: skip
+            started = time.perf_counter()
+            if subprocess.run(cmd, check=False, capture_output=True).returncode == 0:
+                elapsed = time.perf_counter() - started
+                best[decoder] = min(elapsed, best.get(decoder, elapsed))
+    return best
+
+
+def choose_decoder(cfg: DecodeConfig, times: dict[str, float]) -> str:
+    if cfg.decoder != "auto":
+        return cfg.decoder
+    software = times.get("software", float("inf"))
+    hardware = times.get("videotoolbox", float("inf"))
+    return "videotoolbox" if hardware < software * (1 - cfg.hwaccel_min_gain) else "software"
+
+
 def next_interval(t: float, fps: float) -> int:
     """Index of the first sampling interval after the one that contains t."""
     return int(np.floor(t * fps + _BOUNDARY_EPS)) + 1
@@ -82,6 +117,7 @@ def next_interval(t: float, fps: float) -> int:
 def stream_frames(
     info: "VideoInfo",
     cfg: DecodeConfig,
+    decoder: str,
     fps: float,
     width: int,
     height: int,
@@ -106,7 +142,7 @@ def stream_frames(
         _to_rgb(info, cfg, width, height),
         "showinfo=checksum=0",
     ])  # fmt: skip
-    cmd = _input_args(info, cfg, seek) + [
+    cmd = _input_args(info, decoder, seek) + [
         "-loglevel", "info", "-vf", filters,
         "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
     ]  # fmt: skip

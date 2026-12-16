@@ -1,4 +1,5 @@
-"""Stage 1: file metadata, a quick face check, and the analysis scale."""
+"""Stage 1: file metadata, a quick face check, the analysis scale, and which
+decoder is faster for this file."""
 
 import json
 import re
@@ -10,8 +11,8 @@ from fractions import Fraction
 from statistics import median
 
 from .config import Config
-from .decode import DecodeError, read_frame
-from .landmarks import FaceLandmarker
+from .decode import DecodeError, read_frame, time_decoders
+from .landmarks import FaceAnalyzer
 
 
 class ProbeError(Exception):
@@ -45,6 +46,7 @@ class ProbeResult:
     scale: float
     width: int  # analysis size
     height: int
+    decode_test: dict[str, float]  # seconds per decoder, see time_decoders
 
 
 def read_info(path: str) -> VideoInfo:
@@ -97,7 +99,7 @@ def count_people(faces_per_frame: Iterable[int], min_presence: float) -> int:
     return people
 
 
-def probe_faces(info: VideoInfo, cfg: Config, landmarker: FaceLandmarker) -> ProbeResult:
+def probe_faces(info: VideoInfo, cfg: Config, analyzer: FaceAnalyzer) -> ProbeResult:
     n = cfg.probe.sample_frames
     times = [info.duration * (i + 0.5) / n for i in range(n)]
     counts: list[int] = []
@@ -105,7 +107,7 @@ def probe_faces(info: VideoInfo, cfg: Config, landmarker: FaceLandmarker) -> Pro
 
     def read(t: float):
         try:
-            return read_frame(info, cfg.decode, t)
+            return read_frame(info, cfg.decode, "software", t)
         except DecodeError:
             return None
 
@@ -116,27 +118,26 @@ def probe_faces(info: VideoInfo, cfg: Config, landmarker: FaceLandmarker) -> Pro
             for frame in pool.map(read, times[i : i + step]):
                 if frame is None:
                     continue
-                faces = landmarker.detect(frame)
+                faces = analyzer.faces(frame)
                 counts.append(len(faces))
-                heights += [(f.box[3] - f.box[1]) * info.height for f in faces]
+                heights += [f.box[3] - f.box[1] for f in faces]
     if not counts:
         raise ProbeError("none of the sample frames could be decoded")
     if not heights:
-        raise ProbeError(
-            f"no face found in {len(counts)} sample frames. Either nobody is on screen, or the "
-            "faces are too small in the frame for the landmarker to detect"
-        )
+        raise ProbeError(f"no face found in {len(counts)} sample frames")
 
     face_px = median(heights)
     scale = min(1.0, cfg.probe.target_face_px / face_px)
+    width, height = _even(info.width * scale), _even(info.height * scale)
     return ProbeResult(
         frames_sampled=len(counts),
         frames_with_face=sum(c > 0 for c in counts),
         people=count_people(counts, cfg.probe.min_presence),
         face_px=face_px,
         scale=scale,
-        width=_even(info.width * scale),
-        height=_even(info.height * scale),
+        width=width,
+        height=height,
+        decode_test=time_decoders(info, cfg.decode, cfg.run.fps, width, height),
     )
 
 

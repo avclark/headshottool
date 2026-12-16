@@ -14,8 +14,12 @@ cache_dir = ".cache"
 models_dir = "models"
 
 [decode]
-hwaccel = "videotoolbox"    # videotoolbox or none; ffmpeg falls back to software
-                            # by itself when the codec is not supported
+decoder = "auto"            # auto, software, or videotoolbox; auto times both in the
+                            # probe and uses the faster one for that file
+test_seconds = 5.0          # length of video decoded in that timing test
+test_rounds = 2             # each decoder is timed this often, best time counts
+hwaccel_min_gain = 0.1      # videotoolbox must be this much faster to be chosen; also
+                            # covers codecs where ffmpeg quietly falls back to software
 hdr_peak_nits = 100.0       # reference white when tone-mapping HDR to SDR
 
 [probe]
@@ -25,10 +29,21 @@ target_face_px = 256        # analysis scale puts the typical face at this heigh
 min_presence = 0.2          # N people are counted when N faces appear together in
                             # at least this share of the frames that have a face
 
+[detector]
+model_url = "https://media.githubusercontent.com/media/opencv/opencv_zoo/26cc381e4d2594bb9f47a26eb8fd96c94a13660d/models/face_detection_yunet/face_detection_yunet_2026may.onnx"
+model_sha256 = "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0"
+input_px = 640              # long side of the image the detector sees; it finds faces of
+                            # roughly 10 to 300 px, so larger is not better
+min_score = 0.7
+nms_overlap = 0.3           # overlapping detections above this are one face
+max_faces = 6
+
 [landmarker]
 model_url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 model_sha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
-max_faces = 6
+crop_margin = 0.5           # added on every side of the detected face, as a share of it
+faces_per_crop = 2          # a neighbour can be in the crop; the best match is kept
+min_overlap = 0.3           # landmarks must overlap the detected face by this much (IoU)
 min_detection_confidence = 0.5
 min_presence_confidence = 0.5
 

@@ -11,7 +11,7 @@ from statistics import median
 from tqdm import tqdm
 
 from .config import Config, ConfigError, load_config
-from .decode import DecodeError, missing_tools
+from .decode import DecodeError, choose_decoder, missing_tools
 
 
 def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
@@ -62,15 +62,16 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(f"{' and '.join(missing)} not found. Install with: brew install ffmpeg")
 
     # Imported here so --help and argument errors do not wait for MediaPipe.
-    from .landmarks import FaceLandmarker, ModelError
+    from .landmarks import FaceAnalyzer
+    from .models import ModelError
     from .probe import ProbeError
 
     failed = 0
     try:
-        with FaceLandmarker(cfg) as landmarker:
+        with FaceAnalyzer(cfg) as analyzer:
             for video in args.videos:
                 try:
-                    process(video, cfg, args.people, landmarker)
+                    process(video, cfg, args.people, analyzer)
                 except (OSError, ProbeError, DecodeError) as e:
                     _fail(f"{video}: {e}")
                     failed += 1
@@ -87,7 +88,7 @@ def _fail(message: str) -> int:
     return 1
 
 
-def process(video: Path, cfg: Config, people: int | None, landmarker) -> None:
+def process(video: Path, cfg: Config, people: int | None, analyzer) -> None:
     from .analyze import analyze
     from .probe import ProbeResult, VideoInfo, count_people, probe_faces, read_info
     from .tracks import SourceCache
@@ -95,23 +96,24 @@ def process(video: Path, cfg: Config, people: int | None, landmarker) -> None:
     started = time.perf_counter()
     cache = SourceCache(cfg.cache_dir, video)
 
-    model = asdict(cfg.landmarker)
+    faces = {"detector": asdict(cfg.detector), "landmarker": asdict(cfg.landmarker)}
     probe_settings = {
         "sample_frames": cfg.probe.sample_frames,
         "target_face_px": cfg.probe.target_face_px,
         "min_presence": cfg.probe.min_presence,
-        "landmarker": model,
+        "faces": faces,
     }
     if saved := cache.load_probe(probe_settings):
         info, probe = VideoInfo(**saved["info"]), ProbeResult(**saved["probe"])
     else:
         print(f"{video.name}: probing")
         info = read_info(str(video.resolve()))
-        probe = probe_faces(info, cfg, landmarker)
+        probe = probe_faces(info, cfg, analyzer)
         cache.save_probe(probe_settings, {"info": asdict(info), "probe": asdict(probe)})
 
+    decoder = choose_decoder(cfg.decode, probe.decode_test)
     analysis = cache.analysis(
-        {"fps": cfg.run.fps, "width": probe.width, "height": probe.height, "landmarker": model}
+        {"fps": cfg.run.fps, "width": probe.width, "height": probe.height, "faces": faces}
     )
     cached = analysis.meta.complete
     if not cached:
@@ -132,22 +134,24 @@ def process(video: Path, cfg: Config, people: int | None, landmarker) -> None:
                 bar.set_postfix_str(f"{speed:.1f}x real time", refresh=False)
                 bar.update(t - bar.n)
 
-            analyze(info, probe, cfg, landmarker, analysis, last_t, progress)
+            analyze(info, probe, cfg, analyzer, decoder, analysis, last_t, progress)
 
     # Streamed, so a long file does not load every blendshape to print totals.
     per_frame: Counter[int] = Counter()
     heights: list[float] = []
+    measured = 0
     last_t = 0.0
     for frame in analysis.frames():
         per_frame[len(frame.faces)] += 1
         heights += [f.box[3] - f.box[1] for f in frame.faces]
+        measured += sum(f.landmarks is not None for f in frame.faces)
         last_t = frame.t
     seen = count_people(per_frame.elements(), cfg.probe.min_presence)
 
     frames = per_frame.total()
     meta = analysis.meta
-    other = max(0.0, meta.elapsed_s - meta.decode_wait_s - meta.landmark_s)
-    bottleneck = "decoding" if meta.decode_wait_s > meta.landmark_s else "the landmarker"
+    other = max(0.0, meta.elapsed_s - meta.decode_wait_s - meta.faces_s)
+    bottleneck = "decoding" if meta.decode_wait_s > meta.faces_s else "finding and measuring faces"
     rows = [
         ("Source", (f"{info.width}x{info.height} {info.codec} ({info.profile}), {info.bit_depth}-bit, "
                    f"{info.fps:.2f} fps, {_clock(info.duration)}")),
@@ -158,8 +162,10 @@ def process(video: Path, cfg: Config, people: int | None, landmarker) -> None:
         ("Frames analyzed", f"{frames} at {cfg.run.fps:g} per second"),
         ("Faces per frame", ", ".join(f"{n}: {c}" for n, c in sorted(per_frame.items()))),
         ("Median face", f"{median(heights):.0f} px tall at source" if heights else "none"),
+        ("Landmarks", f"{measured} of {len(heights)} faces measured"),
+        ("Decoder", f"{meta.decoder} ({_why(cfg, probe.decode_test)})"),
         ("Speed", (f"{meta.video_s / meta.elapsed_s:.1f}x real time; limited by {bottleneck} "
-                  f"(waiting on decode {meta.decode_wait_s:.0f}s, landmarker {meta.landmark_s:.0f}s, "
+                  f"(waiting on decode {meta.decode_wait_s:.0f}s, faces {meta.faces_s:.0f}s, "
                   f"other {other:.0f}s)")),
         ("Elapsed", f"{time.perf_counter() - started:.1f}s"
                     + (" (analysis read from cache)" if cached else "")),
@@ -172,6 +178,12 @@ def process(video: Path, cfg: Config, people: int | None, landmarker) -> None:
     if people and people != seen:
         print(f"  WARNING: --people {people} was given, but {seen} seen together")
     print()
+
+
+def _why(cfg: Config, times: dict[str, float]) -> str:
+    test = ", ".join(f"{name} {s:.1f}s" for name, s in times.items())
+    chosen = "picked by timing" if cfg.decode.decoder == "auto" else "set in config.toml"
+    return f"{chosen}; probe test: {test}"
 
 
 def _clock(s: float) -> str:

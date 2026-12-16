@@ -68,18 +68,26 @@ While running, show a progress bar with percent done, speed relative to real tim
 
 Eight stages run in order for each input file. The source is analyzed at reduced resolution and touched at full resolution only for the short windows around final candidates. That split is what makes 30 GB, 90-minute files practical.
 
-1. **Probe.** Read duration, resolution, frame rate, codec, bit depth, and rotation with `ffprobe`. Decode about 40 frames spread across the file at full resolution and detect faces. Record how many people appear and the typical face height in pixels. Choose an analysis scale that puts the typical face near 256 px tall, never above source resolution. A 4K close-up gets a large downscale. A 4K wide couch shot gets little or none.
-2. **Analyze.** Make one sequential pass through `ffmpeg` with hardware decoding, delivering frames at `--fps` and the analysis scale. Run MediaPipe Face Landmarker on each frame with blendshapes and the transformation matrix on, and a face limit of 6. Store one record per face per frame: timestamp, face box, 52 blendshape scores, head pose, and sharpness. Append records to the cache as they are produced. Never hold more than a small batch of frames in memory.
+1. **Probe.** Read duration, resolution, frame rate, codec, bit depth, and rotation with `ffprobe`. Decode about 40 frames spread across the file at full resolution and find faces the same way stage 2 does. Record how many people appear and the typical face height in pixels. Choose an analysis scale that puts the typical face near 256 px tall, never above source resolution. A 4K close-up gets a large downscale. A 4K wide couch shot gets little or none. Then time a few seconds of decoding from the middle of the file with software and with VideoToolbox, at the analysis scale, and use the faster one for this file. Report the choice in the summary. `decoder` in `config.toml` overrides it.
+2. **Analyze.** Make one sequential pass through `ffmpeg` with the decoder chosen in the probe, delivering frames at `--fps` and the analysis scale. On each frame, detect, crop, then landmark: the YuNet detector finds up to 6 faces on a copy 640 px on its long side, each face is cropped with a 50% margin, and MediaPipe Face Landmarker runs on the crop with blendshapes and the transformation matrix on. Every file takes this one path, isolated or shared. Store one record per face per frame: timestamp, face box, detector score, 52 blendshape scores, head pose, and sharpness. A face that is detected but cannot be landmarked is stored without blendshapes and pose, so grouping still knows the person was there. Append records to the cache as they are produced. Never hold more than a small batch of frames in memory.
 3. **Group into tracks.** Assign every face record to a person. See the next section.
 4. **Reject.** Drop records that fail a hard rule. Count rejections by reason, per track.
 5. **Baseline and score.** Compute each person's neutral face for this video, then score every surviving record by how far it departs from that neutral.
 6. **Find moments.** Smooth each track's score over time and take its local peaks, with a minimum time gap between peaks.
-7. **Refine at full resolution.** For each peak, seek to its timestamp in the source and decode about half a second each side at full resolution and full frame rate. Re-run the landmarker on the person's face region and keep the frame with the best combined sharpness and score. These short windows are the only full-resolution decoding in the run. Cache the chosen frames.
+7. **Refine at full resolution.** For each peak, seek to its timestamp in the source and decode about half a second each side at full resolution and full frame rate. Re-run detect, crop, landmark on the person's face region and keep the frame with the best combined sharpness and score. These short windows are the only full-resolution decoding in the run. Cache the chosen frames.
 8. **Diversify, rank, and write.** Cluster candidates by blendshape vector and pick across clusters. Rank with the vision model, or by local score with `--no-vlm`. Write the top `--count` per person.
 
 Selection is always by rank, never by a pass/fail threshold on expressiveness. If a track has fewer usable frames than `--count`, return what exists and say so in the summary.
 
 Frames are identified by timestamp everywhere, never by frame number, because Riverside files often have a variable frame rate.
+
+### Why a separate face detector
+
+The landmarker's built-in detector misses faces under roughly a fifth of the image height, whatever the analysis scale. On the 15-minute 4K couch clip, where faces are about 280 to 290 px tall, the landmarker alone found the person on the left in 34 of 2,701 sampled frames and the person on the right in none. With YuNet in front, both were detected in all 2,701 and landmarked in 2,692 and 2,568.
+
+YuNet comes from the OpenCV model zoo under the MIT license, which permits commercial use. Use the `2026may` file: it accepts any input size, which OpenCV 5 needs. It finds faces of about 10 to 300 px, so it gets a reduced image and not the full frame. It sometimes takes a raised hand for a face; those hits are rare and nearly always fail the landmark step.
+
+Head pose is measured in each face's own crop, so it is relative to the line from the camera to that face, not to the center of the frame.
 
 ## Grouping people into tracks
 
@@ -158,9 +166,11 @@ Python 3.11, packaged with a `pyproject.toml` that installs a `headshots` consol
 | --- | --- |
 | `cli.py` | Argument parsing, per-file loop, progress display, summary output |
 | `config.py` | All thresholds, weights, and the model name, loaded from `config.toml` with defaults |
-| `probe.py` | `ffprobe` metadata, sample-frame face check, analysis scale choice |
-| `decode.py` | `ffmpeg` pipes: the sequential analysis stream, and full-resolution window reads by timestamp |
-| `landmarks.py` | MediaPipe Face Landmarker wrapper; returns blendshapes, pose, face box per face |
+| `probe.py` | `ffprobe` metadata, sample-frame face check, analysis scale and decoder choice |
+| `decode.py` | `ffmpeg` pipes: the sequential analysis stream, full-resolution window reads by timestamp, and the software/VideoToolbox timing test |
+| `analyze.py` | The sequential analysis pass: reads frames, measures faces, appends records to the cache, resumes |
+| `models.py` | Model downloads, checked against the SHA-256 in `config.toml` |
+| `landmarks.py` | YuNet face detection, then MediaPipe Face Landmarker on each face's crop; returns blendshapes, pose, face box per face |
 | `grouping.py` | Tracklets, face embeddings, clustering into people |
 | `tracks.py` | The `FaceTrack` and `FaceRecord` data classes and the on-disk cache |
 | `quality.py` | Rejection rules, automatic relaxation, sharpness |
@@ -169,20 +179,21 @@ Python 3.11, packaged with a `pyproject.toml` that installs a `headshots` consol
 | `vlm_rank.py` | Vision-model requests, JSON validation, fallback |
 | `output.py` | Frame and crop writing, contact sheet, `people.jpg`, `picks.json` |
 
-Python dependencies: `mediapipe`, `opencv-python`, `numpy`, `scipy` (peak finding), `scikit-learn` (clustering), `Pillow` (contact sheet), `tqdm` (progress), `anthropic`. No PyTorch, no Hugging Face models, no web framework.
+Python dependencies: `mediapipe`, `opencv-contrib-python`, `numpy`, `scipy` (peak finding), `scikit-learn` (clustering), `Pillow` (contact sheet), `tqdm` (progress), `anthropic`. No PyTorch, no Hugging Face models, no web framework. Use `opencv-contrib-python`, not `opencv-python`: MediaPipe installs the contrib build, and having both puts two copies of `cv2` in the same folder.
 
 System dependency: `ffmpeg` and `ffprobe`, installed with Homebrew. Check for both at startup and exit with a clear message if either is missing.
 
 Implementation rules:
 
-- All video decoding goes through `ffmpeg`, with VideoToolbox hardware decoding where the codec supports it and a software fallback. Do not use OpenCV's `VideoCapture`.
+- All video decoding goes through `ffmpeg`, with software or VideoToolbox decoding, whichever the probe measures as faster for that file. Software is the choice on a near tie, which also covers codecs VideoToolbox does not support. On an M2 Max, software won the full analysis pass on all three H.264 test clips by about 1.8 to 2.2 times, landmarking included. Do not use OpenCV's `VideoCapture`.
+- Tried and left out, because they did not help: scaling on the GPU with `scale_vt` (4 to 14% faster than plain VideoToolbox, still far behind software) and skipping non-reference frames in software decoding (no measurable gain).
 - Address frames by timestamp. Assume variable frame rate.
 - Honor rotation metadata. Convert 10-bit and HDR sources to 8-bit sRGB for analysis and for output. Footage shot in a log profile is written as it is, with a note in the summary.
 - Memory use stays flat regardless of file length. Stream frames, write records to the cache as they arrive, and never build a list of decoded frames.
 - The analysis cache is resumable. An interrupted run picks up where it stopped, and a re-run with different thresholds skips stages 1 and 2 entirely.
 - Key the cache on file path, size, and modified time, so a changed source is re-analyzed.
 - No caching of model results keyed on image content.
-- Download the `face_landmarker.task` model and the embedding model on first run into a cache folder and reuse them.
+- Download the `face_landmarker.task` model, the YuNet detector, and the embedding model on first run into a cache folder and reuse them.
 
 ## Acceptance checks
 
@@ -193,7 +204,7 @@ Version 1 is done when all of these hold across three real files: a Riverside is
 - [ ] No two picks for the same person are within 5 seconds of each other.
 - [ ] Each person's picks include at least 3 distinct expression tags.
 - [ ] A 90-minute, 30 GB, 4K file completes without error, with memory under 4 GB throughout.
-- [ ] The analysis pass runs at least 3 times faster than real time on Apple Silicon. If it does not, the summary states the measured speed and whether decoding or the landmarker is the bottleneck.
+- [ ] The analysis pass runs at least 3 times faster than real time on Apple Silicon. If it does not, the summary states the measured speed and whether decoding or finding and measuring faces is the bottleneck.
 - [ ] A run interrupted partway through analysis resumes from the cache.
 - [ ] A re-run with changed thresholds skips analysis and finishes in under 2 minutes.
 - [ ] For the Riverside file, each saved frame matches the video at its stated timestamp when checked in a player.
