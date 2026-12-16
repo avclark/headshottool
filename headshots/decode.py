@@ -24,6 +24,9 @@ HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 # exactly on an interval boundary but whose timestamp was rounded down.
 _BOUNDARY_EPS = 0.001
 
+# Shorter than any frame, longer than any rounding.
+_SEEK_MARGIN_S = 0.002
+
 DECODERS = ("software", "videotoolbox")
 
 _SHOWINFO_PTS = re.compile(r"Parsed_showinfo.*\bpts:\s*(-?\d+)")
@@ -61,20 +64,26 @@ def _to_rgb(info: "VideoInfo", cfg: DecodeConfig, width: int, height: int) -> st
     return f"scale={width}:{height}:flags=area{matrix},format=rgb24"
 
 
-def read_frame(info: "VideoInfo", cfg: DecodeConfig, decoder: str, t: float) -> np.ndarray | None:
-    """One full-resolution RGB frame at or just after t. None if there is none."""
-    cmd = _input_args(info, decoder, t) + [
+def read_frame(
+    info: "VideoInfo", cfg: DecodeConfig, decoder: str, t: float, width: int = 0, height: int = 0
+) -> np.ndarray | None:
+    """The RGB frame at t, or the next one if none starts there. None if there is
+    none. Full resolution unless a size is given."""
+    width, height = width or info.width, height or info.height
+    # Timestamps are rounded to a microsecond, so aim slightly early. Otherwise
+    # ffmpeg would skip a frame whose timestamp was rounded up.
+    cmd = _input_args(info, decoder, max(0.0, t - _SEEK_MARGIN_S)) + [
         "-loglevel", "error",
-        "-vf", _to_rgb(info, cfg, info.width, info.height),
+        "-vf", _to_rgb(info, cfg, width, height),
         "-frames:v", "1", "-f", "rawvideo", "pipe:1",
     ]  # fmt: skip
     out = subprocess.run(cmd, check=False, capture_output=True)
-    size = info.width * info.height * 3
+    size = width * height * 3
     if len(out.stdout) < size:
         if out.returncode != 0:
             raise DecodeError(out.stderr.decode(errors="replace").strip()[-800:])
         return None
-    return np.frombuffer(out.stdout, np.uint8, size).reshape(info.height, info.width, 3)
+    return np.frombuffer(out.stdout, np.uint8, size).reshape(height, width, 3)
 
 
 def time_decoders(

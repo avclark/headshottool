@@ -109,7 +109,7 @@ class FaceAnalyzer:
             xs = [p.x * side + left for p in points]
             ys = [p.y * side + top for p in points]
             found = (min(xs), min(ys), max(xs), max(ys))
-            if (overlap := _iou(found, box)) < best_overlap:
+            if (overlap := iou(found, box)) < best_overlap:
                 continue
             if not self.blendshape_names:
                 self.blendshape_names = [s.category_name for s in shapes]
@@ -134,7 +134,7 @@ def _square_crop(rgb: np.ndarray, box: Box, margin: float) -> tuple[np.ndarray, 
     return crop, left, top
 
 
-def _iou(a: Box, b: Box) -> float:
+def iou(a: Box, b: Box) -> float:
     w = min(a[2], b[2]) - max(a[0], b[0])
     h = min(a[3], b[3]) - max(a[1], b[1])
     if w <= 0 or h <= 0:

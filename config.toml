@@ -50,3 +50,66 @@ min_presence_confidence = 0.5
 [analysis]
 flush_every_frames = 30     # records written to disk at least this often
 short_read_warning_s = 5.0  # warn when decoding ends this far before the end
+
+[rejection]
+max_blink = 0.4             # either eyeBlink blendshape above this
+max_yaw = 30.0              # degrees
+max_pitch = 20.0            # degrees
+min_face_px = 160           # face height at source resolution
+min_sharpness_percentile = 30.0  # of the track's own sharpness
+relax_below = 4             # widen yaw when fewer than this times --count survive
+relax_yaw_step = 5.0
+relax_yaw_max = 45.0
+
+[scoring]
+min_live_range = 0.02       # a blendshape whose 5th to 95th percentile range in a
+                            # track is below this is left out of scoring for it
+min_spread = 0.1            # floor for the interquartile range deviations are divided by
+shape_penalty = 1.0         # subtracted at full strength of mouthFunnel or mouthPucker
+shape_start = 0.1           # the larger of the two where the penalty starts
+shape_full = 0.5            # and where it reaches full strength
+jaw_penalty = 0.5           # subtracted when the jaw moves at full speed
+jaw_start = 0.3             # jawOpen change per second where the penalty starts
+jaw_full = 1.2              # and where it reaches full strength
+jaw_max_gap_s = 0.8         # samples further apart than this are not neighbours
+gaze_full = 0.6             # eyeLook offset that counts as looking fully away
+
+# Expressiveness weight per feature. Left and right blendshapes share a weight.
+[scoring.weights]
+mouthSmile = 1.0
+jawOpen = 0.8
+browInnerUp = 0.8
+browOuterUp = 0.8
+browDown = 0.8
+eyeWide = 1.0
+other = 0.15                # every blendshape not named here
+_neutral = 0.0
+eyeBlink = 0.0
+eyeLookUp = 0.0
+eyeLookDown = 0.0
+eyeLookIn = 0.0
+eyeLookOut = 0.0
+mouthFunnel = 0.0           # handled by the speech penalty
+mouthPucker = 0.0
+
+# Local final score. Each part is scaled 0 to 1 within the track.
+[scoring.final]
+expressiveness = 0.55
+sharpness = 0.20
+frontality = 0.15
+face_size = 0.10
+
+[peaks]
+smooth_s = 1.0              # averaging window for the expressiveness curve
+min_gap_s = 5.0             # between two peaks
+
+[debug]
+peaks = 12                  # highest peaks shown in peaks.jpg
+neutral = 6                 # frames from the flattest stretches, for comparison
+neutral_window_s = 5.0      # length of such a stretch
+neutral_min_usable = 0.8    # share of its samples that must have survived rejection
+blink_crops = 16
+blink_from = 0.2
+blink_to = 0.6
+tile_px = 480               # width of one frame in peaks.jpg
+crop_px = 320               # size of one crop in blink.jpg

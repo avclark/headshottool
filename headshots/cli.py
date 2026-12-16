@@ -19,13 +19,13 @@ def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="headshots",
         description="Pick the best headshot frames of each person in one or more videos.",
-        epilog="Build step 1: the tool probes and analyzes files and prints a summary. It does not "
-        "write picks yet, so options marked [later] are accepted but have no effect.",
+        epilog="Build step 2: the tool analyzes files and scores isolated ones. It does not write "
+        "picks yet, so options marked [later] are accepted but have no effect.",
     )
     p.add_argument("videos", nargs="+", type=Path, metavar="video")
-    p.add_argument("--out", default=run.out, help=f"[later] output folder (default {run.out})")
+    p.add_argument("--out", default=run.out, help=f"output folder (default {run.out})")
     p.add_argument("--count", type=_positive_int, default=run.count,
-                   help=f"[later] headshots per person (default {run.count})")  # fmt: skip
+                   help=f"headshots per person (default {run.count})")  # fmt: skip
     p.add_argument("--people", type=_positive_int, default=run.people or None,
                    help="people in the file (default: work it out)")  # fmt: skip
     p.add_argument("--fps", type=_positive_float, default=run.fps,
@@ -35,7 +35,7 @@ def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
                    help=f"[later] candidates sent to the vision model (default {run.candidates})")  # fmt: skip
     p.add_argument("--format", choices=("png", "jpg"), default=run.format,
                    help=f"[later] image format (default {run.format})")  # fmt: skip
-    p.add_argument("--debug", action="store_true", help="[later] write the expressiveness curve")
+    p.add_argument("--debug", action="store_true", help="write the expressiveness curve, peak frames, blink samples, and rejection counts")
     return p.parse_args(argv)
 
 
@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         return _fail(str(e))
     args = parse_args(cfg, argv)
-    cfg.run.fps = args.fps
+    cfg.run.fps, cfg.run.count, cfg.run.out = args.fps, args.count, args.out
     if missing := missing_tools():
         return _fail(f"{' and '.join(missing)} not found. Install with: brew install ffmpeg")
 
@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         with FaceAnalyzer(cfg) as analyzer:
             for video in args.videos:
                 try:
-                    process(video, cfg, args.people, analyzer)
+                    process(video, cfg, args.people, args.debug, analyzer)
                 except (OSError, ProbeError, DecodeError) as e:
                     _fail(f"{video}: {e}")
                     failed += 1
@@ -88,7 +88,7 @@ def _fail(message: str) -> int:
     return 1
 
 
-def process(video: Path, cfg: Config, people: int | None, analyzer) -> None:
+def process(video: Path, cfg: Config, people: int | None, debug: bool, analyzer) -> None:
     from .analyze import analyze
     from .probe import ProbeResult, VideoInfo, count_people, probe_faces, read_info
     from .tracks import SourceCache
@@ -177,7 +177,46 @@ def process(video: Path, cfg: Config, people: int | None, analyzer) -> None:
         print(f"  WARNING: decoding stopped at {_clock(last_t)}, before the end of the file")
     if people and people != seen:
         print(f"  WARNING: --people {people} was given, but {seen} seen together")
+    if (people or seen) == 1:
+        score_track(video, info, decoder, cfg, analysis, debug)
+    else:
+        print("  Not scored: files with several people need grouping (build step 4)")
     print()
+
+
+def score_track(video: Path, info, decoder: str, cfg: Config, analysis, debug: bool) -> None:
+    """Stages 4 to 6 for an isolated file."""
+    from .debug import rejection_lines, write_debug
+    from .grouping import isolated_track
+    from .quality import reject_with_relaxation
+    from .scoring import score
+    from .selection import find_peaks, flattest, usable_curve
+
+    track = isolated_track(
+        analysis.frames(), analysis.meta.blendshape_names, (info.width, info.height)
+    )
+    if not len(track):
+        print("  Not scored: no face could be measured")
+        return
+    rejection = reject_with_relaxation(track, cfg.rejection, cfg.run.count)
+    print(f"\n  Rejection, {len(track)} measured faces, yaw limit {rejection.yaw_limit:g} degrees")
+    for line in rejection_lines(track, rejection):
+        print(f"    {line}")
+    if not rejection.keep.any():
+        print("  Not scored: every frame was rejected")
+        return
+    scores = score(track, rejection.keep, cfg.scoring)
+    curve = usable_curve(track.t, scores.expressiveness, rejection.keep, cfg.peaks.smooth_s)
+    peaks = find_peaks(track.t, curve, cfg.peaks.min_gap_s)
+    print(f"  Peaks            {len(peaks)}, at least {cfg.peaks.min_gap_s:g}s apart")
+    if debug:
+        d = cfg.debug
+        neutral = flattest(track.t, curve, d.neutral_window_s, d.neutral_min_usable, d.neutral)
+        folder = Path(cfg.run.out) / video.stem / "debug"
+        write_debug(
+            folder, info, decoder, cfg, track, rejection, scores, curve, peaks, neutral
+        )
+        print(f"  Debug files      {folder}")
 
 
 def _why(cfg: Config, times: dict[str, float]) -> str:

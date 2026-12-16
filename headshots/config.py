@@ -2,7 +2,7 @@
 missing or misspelled key is an error, not a silent fallback."""
 
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.toml"
@@ -73,6 +73,61 @@ class AnalysisConfig:
 
 
 @dataclass
+class RejectionConfig:
+    max_blink: float
+    max_yaw: float
+    max_pitch: float
+    min_face_px: float
+    min_sharpness_percentile: float
+    relax_below: int
+    relax_yaw_step: float
+    relax_yaw_max: float
+
+
+@dataclass
+class FinalWeights:
+    expressiveness: float
+    sharpness: float
+    frontality: float
+    face_size: float
+
+
+@dataclass
+class ScoringConfig:
+    min_live_range: float
+    min_spread: float
+    shape_penalty: float
+    shape_start: float
+    shape_full: float
+    jaw_penalty: float
+    jaw_start: float
+    jaw_full: float
+    jaw_max_gap_s: float
+    gaze_full: float
+    weights: dict[str, float]  # by feature name, plus "other"
+    final: FinalWeights
+
+
+@dataclass
+class PeaksConfig:
+    smooth_s: float
+    min_gap_s: float
+
+
+@dataclass
+class DebugConfig:
+    peaks: int
+    neutral: int
+    neutral_window_s: float
+    neutral_min_usable: float
+    blink_crops: int
+    blink_from: float
+    blink_to: float
+    tile_px: int
+    crop_px: int
+
+
+@dataclass
 class Config:
     run: RunConfig
     paths: PathsConfig
@@ -81,6 +136,10 @@ class Config:
     detector: DetectorConfig
     landmarker: LandmarkerConfig
     analysis: AnalysisConfig
+    rejection: RejectionConfig
+    scoring: ScoringConfig
+    peaks: PeaksConfig
+    debug: DebugConfig
     root: Path
 
     @property
@@ -102,13 +161,22 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
 
     sections = {f.name: f.type for f in fields(Config) if f.name != "root"}
     _check_keys(path, "section", set(data), set(sections))
-    loaded = {}
-    for name, cls in sections.items():
-        _check_keys(path, f"key in [{name}]", set(data[name]), {f.name for f in fields(cls)})
-        loaded[name] = cls(**data[name])
+    loaded = {name: _load(path, name, cls, data[name]) for name, cls in sections.items()}
+    if "other" not in loaded["scoring"].weights:
+        raise ConfigError(f"{path}: missing key in [scoring.weights]: other")
     if loaded["decode"].decoder not in ("auto", "software", "videotoolbox"):
         raise ConfigError(f"{path}: decoder must be auto, software, or videotoolbox")
     return Config(root=path.parent, **loaded)
+
+
+def _load(path: Path, name: str, cls: type, values: dict):
+    _check_keys(path, f"key in [{name}]", set(values), {f.name for f in fields(cls)})
+    nested = {
+        f.name: _load(path, f"{name}.{f.name}", f.type, values[f.name])
+        for f in fields(cls)
+        if is_dataclass(f.type)
+    }
+    return cls(**(values | nested))
 
 
 def _check_keys(path: Path, what: str, found: set, expected: set) -> None:

@@ -14,7 +14,12 @@ dependencies = [
     "opencv-contrib-python",
     "numpy",
     "tqdm",
+    "Pillow",
+    "matplotlib",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
 
 [project.scripts]
 headshots = "headshots.cli:main"

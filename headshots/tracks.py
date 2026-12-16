@@ -16,6 +16,8 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from .landmarks import Box, Landmarks
 
 
@@ -62,6 +64,61 @@ class FrameRecord:
             lm = Landmarks(*f["pose"], f["bs"]) if f["pose"] else None
             faces.append(FaceRecord(t, tuple(f["box"]), f["score"], f["sharp"], lm))
         return cls(t, faces)
+
+
+@dataclass
+class FaceTrack:
+    """One person's measured faces across one video, as parallel arrays in time
+    order. Every stage after grouping works on this."""
+
+    blendshape_names: list[str]
+    frame_size: tuple[int, int]  # source width and height
+    t: np.ndarray
+    box: np.ndarray  # (n, 4), source pixels
+    sharpness: np.ndarray
+    yaw: np.ndarray
+    pitch: np.ndarray
+    blendshapes: np.ndarray  # (n, 52)
+    covered: np.ndarray  # overlaps another measured face in the same frame
+
+    @classmethod
+    def build(
+        cls,
+        records: list[FaceRecord],
+        covered: list[bool],
+        blendshape_names: list[str],
+        frame_size: tuple[int, int],
+    ) -> "FaceTrack":
+        """Every record must have landmarks."""
+        return cls(
+            blendshape_names=blendshape_names,
+            frame_size=frame_size,
+            t=np.array([r.t for r in records]),
+            box=np.array([r.box for r in records]).reshape(-1, 4),
+            sharpness=np.array([r.sharpness for r in records]),
+            yaw=np.array([r.landmarks.yaw for r in records]),
+            pitch=np.array([r.landmarks.pitch for r in records]),
+            blendshapes=np.array([r.landmarks.blendshapes for r in records]).reshape(
+                -1, len(blendshape_names)
+            ),
+            covered=np.array(covered, dtype=bool),
+        )
+
+    def __len__(self) -> int:
+        return len(self.t)
+
+    @property
+    def height(self) -> np.ndarray:
+        return self.box[:, 3] - self.box[:, 1]
+
+    def shape(self, name: str) -> np.ndarray:
+        """One blendshape over time."""
+        return self.blendshapes[:, self.blendshape_names.index(name)]
+
+    @property
+    def blink(self) -> np.ndarray:
+        """The more closed eye."""
+        return np.maximum(self.shape("eyeBlinkLeft"), self.shape("eyeBlinkRight"))
 
 
 @dataclass

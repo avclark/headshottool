@@ -42,7 +42,7 @@ headshots couch_episode.mp4 --people 2
 | `--no-vlm` | off | Skip the vision-model ranking and use local scores only |
 | `--candidates` | 48 | Candidates per person sent to the vision model |
 | `--format` | `png` | `png` or `jpg` |
-| `--debug` | off | Also write the expressiveness curve and rejected-frame counts |
+| `--debug` | off | Also write tuning images and numbers to `<out>/<file>/debug/`, see Debug output |
 
 Output layout:
 
@@ -96,13 +96,26 @@ Grouping decides which face belongs to which person. It runs on every file, and 
 - **Tracklets.** Link face boxes from one sample to the next by overlap. A tracklet ends when the face is lost or the shot changes. In a fixed couch shot each person is usually one long tracklet.
 - **Embeddings.** For each tracklet, compute a face embedding on a handful of its sharpest, most frontal samples and average them.
 - **Merging.** Cluster tracklet embeddings into people. `--people` fixes the number of clusters. Without it, choose the number automatically and drop clusters that cover under 2% of samples, which removes passers-by, photos on a wall, and false detections.
-- **Isolated files.** When the probe finds one person, keep the dominant cluster and discard the rest.
+- **Isolated files.** When the probe finds one person, keep the dominant cluster and discard the rest. Until step 4 adds clusters: ignore detections that got no landmarks, and when a frame has more than one landmarked face, keep the one closest to the track's usual position and size.
 - **Embedding model.** Use a face-embedding model whose license permits commercial use. First choice is OpenCV's SFace through `cv2.FaceRecognizerSF`, because OpenCV is already a dependency. Confirm the license at build time; several popular pretrained face models are released for non-commercial research only.
 - **Labels.** People are named `person_1`, `person_2` in order of screen position, left to right. Write `people.jpg` with one clear face per label.
 
 Embeddings are used only to group faces within one video. They are not matched against names, other videos, or any outside source, and they are not kept beyond the run's cache.
 
 Two things differ in shared-frame footage and the scoring rules account for both: people turn toward each other instead of the camera, and faces are smaller. A face in a 4K wide shot may be 250 to 400 px tall, against 1,000 px or more in an isolated close-up. Report face height for every pick and print a warning when a track's median is under 300 px, because those headshots will be soft when enlarged.
+
+Measured on the first real couch clip (4K, 15 minutes, 2,701 sampled frames):
+
+| | Left person | Right person |
+| --- | --- | --- |
+| Typical yaw, either direction | 49 degrees | 59 degrees |
+| Typical face height | 279 px | 294 px |
+| Frames within 30 degrees yaw and 20 degrees pitch | 10 | 92 |
+| Frames within 45 degrees yaw and 20 degrees pitch | 532 | 349 |
+
+The 45 degree cap on relaxation stays. Most couch picks will be three-quarter views, and both people fall under the 300 px warning.
+
+**To check in step 4:** whether blendshapes can be trusted at high yaw. Half the face is hidden from the camera there, and the values for the far side are the model's guess. On this clip, `eyeWide` was live only on one side of each face and jaw movement read far lower than on the isolated clips. Nothing has been tuned against this clip so far.
 
 ## Scoring details
 
@@ -112,13 +125,18 @@ All numbers below are starting values. Put them in one config file so they can b
 
 | Rule | Starting threshold | Why |
 | --- | --- | --- |
-| Blink | either `eyeBlink` blendshape above 0.4 | Closed and half-closed eyes ruin a thumbnail |
+| Blink | either `eyeBlink` blendshape above 0.4 (under review, see below) | Closed and half-closed eyes ruin a thumbnail |
 | Head turned | yaw beyond 30 degrees, pitch beyond 20 degrees | Thumbnails need a mostly frontal face |
 | Face too small | face height under 160 px at source resolution | Crop would be too soft to use |
-| Blur | sharpness below the track's own 30th percentile | Relative to the track, so it adapts to each camera and each seat |
-| Cut off or covered | face box touches the frame edge or overlaps another face box | Partial faces and one person in front of another |
+| Blur | sharpness below the track's own 30th percentile (under review, see below) | Relative to the track, so it adapts to each camera and each seat |
+| Cut off or covered | face box touches the frame edge or overlaps another landmarked face box | Partial faces and one person in front of another |
 
 All rules apply per track. Sharpness is measured on the face crop: at analysis scale in stage 2 for ranking, and at source resolution in stage 7 for the final choice.
+
+**Under review after step 2.** Both thresholds are still at their starting values.
+
+- *Blur.* On both isolated clips the 30th percentile sits at about 0.9 of the track's median sharpness, so it rejects frames that look sharp. It removed about 45% of the most expressive frames that passed the blink, yaw, and pitch rules. Visible softness starts near 0.6 of the median, which is about the 10th percentile.
+- *Blink.* On both clips the eyes look lowered or heavy from about 0.33, below the 0.4 limit.
 
 **Gaze is a penalty, not a rejection.** Riverside guests look at their screen and couch guests look at each other, so a hard gaze rule would discard most of the footage. Frames with eyes toward the camera score higher.
 
@@ -127,13 +145,14 @@ All rules apply per track. Sharpness is measured on the face crop: at analysis s
 ### Baseline and expressiveness
 
 - **Baseline:** the per-blendshape median across all surviving frames of the track. People spend most of a podcast near neutral, so the median is the resting face.
-- **Spread:** the per-blendshape interquartile range across the track, floored at a small value to avoid dividing by near zero.
-- **Expressiveness:** for each frame, the weighted sum of positive deviations from baseline, each divided by spread. Weight the blendshapes that read at thumbnail size higher: smile, jaw open, brow raise, brow down, eye wide, cheek squint. Weight blink and gaze at zero.
-- **Speech penalty:** mid-word mouth shapes score high on jaw and lip movement but look bad. Subtract a penalty when `mouthFunnel` or `mouthPucker` is high, and when jaw openness is changing fast between neighbouring samples.
+- **Dead channels:** a blendshape whose 5th to 95th percentile range over the whole track is under 0.02 is left out of scoring for that track, so dividing by a floored spread never amplifies noise. `--debug` lists them. On all clips so far `cheekSquint`, `noseSneer`, and `cheekPuff` are dead, and `eyeWide` is dead on both isolated clips.
+- **Spread:** the per-blendshape interquartile range across the track's surviving frames, floored at 0.1. With a lower floor, a movement the person rarely makes outweighs everything else.
+- **Expressiveness:** for each frame, the weighted sum of positive deviations from baseline, each divided by spread. Weight the blendshapes that read at thumbnail size higher: smile, jaw open, brow raise, brow down, eye wide. Left and right blendshapes share one weight. Weight blink and gaze at zero.
+- **Speech penalty:** mid-word mouth shapes score high on jaw and lip movement but look bad. Subtract a penalty when `mouthFunnel` or `mouthPucker` is high, and when jaw openness is changing fast between neighbouring samples. In practice `mouthFunnel` never passed 0.10 on either isolated clip, so `mouthPucker` and the jaw do the work.
 
 ### Peaks and variety
 
-- Smooth expressiveness with a window of about 1 second before peak finding.
+- Smooth expressiveness with a window of about 1 second before peak finding. Rejected frames still count in the average of their neighbours, but cannot be peaks themselves. Otherwise a usable frame between two rejected ones is never smoothed, and one-frame blips win.
 - Minimum 5 seconds between candidates, so one long laugh yields one candidate.
 - Cluster candidate blendshape vectors with k-means, k near 6. Fill the candidate list round-robin across clusters, best score first within each cluster.
 - Always include the 4 highest-scoring frames regardless of cluster.
@@ -141,6 +160,16 @@ All rules apply per track. Sharpness is measured on the face crop: at analysis s
 ### Local final score
 
 Used for ordering candidates and as the full ranking under `--no-vlm`: 55% expressiveness, 20% sharpness, 15% frontality (head pose and gaze), 10% face size relative to the track's largest. Each is scaled 0 to 1 within the track. The face-size term matters when framing changes during a file, so tighter shots win over wider ones of the same moment.
+
+### Debug output
+
+`--debug` writes these per file to `<out>/<file>/debug/`:
+
+- `curve.png`: smoothed expressiveness over time, with peaks marked and rejected stretches shaded.
+- `peaks.jpg`: the 12 highest peaks with timestamp, score, and main movements, then 6 frames from the flattest stretches for comparison.
+- `blink.jpg`: 16 faces with blink values from 0.2 to 0.6 that pass every other rule, for choosing the cutoff by eye.
+- `pose.png`: yaw and pitch histograms with the limits.
+- `report.txt`: rejections by reason, distributions, excluded blendshapes, and every peak.
 
 ## Vision-model ranking
 
@@ -177,9 +206,10 @@ Python 3.11, packaged with a `pyproject.toml` that installs a `headshots` consol
 | `scoring.py` | Baseline, expressiveness, speech penalty, local final score |
 | `selection.py` | Peak finding, time-gap rule, full-resolution refinement, clustering, candidate list |
 | `vlm_rank.py` | Vision-model requests, JSON validation, fallback |
+| `debug.py` | The `--debug` images and report |
 | `output.py` | Frame and crop writing, contact sheet, `people.jpg`, `picks.json` |
 
-Python dependencies: `mediapipe`, `opencv-contrib-python`, `numpy`, `scipy` (peak finding), `scikit-learn` (clustering), `Pillow` (contact sheet), `tqdm` (progress), `anthropic`. No PyTorch, no Hugging Face models, no web framework. Use `opencv-contrib-python`, not `opencv-python`: MediaPipe installs the contrib build, and having both puts two copies of `cv2` in the same folder.
+Python dependencies: `mediapipe`, `opencv-contrib-python`, `numpy`, `scikit-learn` (clustering), `Pillow` (contact sheet), `matplotlib` (debug plots), `tqdm` (progress), `anthropic`. Peak finding is a few lines of our own, because `scipy` spaces peaks by sample count and samples here are unevenly spaced. No PyTorch, no Hugging Face models, no web framework. Use `opencv-contrib-python`, not `opencv-python`: MediaPipe installs the contrib build, and having both puts two copies of `cv2` in the same folder.
 
 System dependency: `ffmpeg` and `ffprobe`, installed with Homebrew. Check for both at startup and exit with a clear message if either is missing.
 
@@ -225,10 +255,10 @@ The quality test is a human one, per person: the user picks their own top 10 fro
 Build in these steps and stop to review output after each one. Develop against 15-minute clips and run the full-length files at each review.
 
 1. Project skeleton, config, CLI, probe, and the analysis pass with its cache. Store every face in every frame from the start. Deliverable: for one isolated file and the couch file, a summary showing source resolution, chosen analysis scale, people seen, and speed relative to real time.
-2. Rejection rules and scoring on isolated files, with `--debug` writing the expressiveness curve as an image. Review: do the peaks line up with real moments in the video?
-3. Peak finding, full-resolution refinement, variety selection, and output writing with `--no-vlm`. Review: the first contact sheet from an isolated file.
+2. Rejection rules, scoring, smoothing, and peak finding on isolated files, with `--debug` output and unit tests for rejection, relaxation, and baseline scoring. Review: do the peaks line up with real moments in the video?
+3. Full-resolution refinement, variety selection, and output writing with `--no-vlm`. Review: the first contact sheet from an isolated file.
 4. Grouping for shared-frame files. Review: `people.jpg` and one contact sheet per person from the couch file.
 5. Vision-model ranking and the reference-thumbnails option. Review: compare ranked output against the step 3 and step 4 contact sheets.
-6. Tests, a timed run on a 90-minute file, and a README with install and usage.
+6. Remaining tests, a timed run on a 90-minute file, and a README with install and usage.
 
 Steps 2 and 3 decide the quality of the picks, and they come before grouping on purpose. Scoring has to be right on the simple case first, so that a bad result on the couch file can be traced to grouping and not to scoring.
