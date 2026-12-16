@@ -1,0 +1,45 @@
+# Test footage
+samples/
+
+# Video and audio sources
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.m4v
+*.wav
+*.mp3
+
+# Tool output and caches
+headshots_out/
+picks/
+*.cache
+.cache/
+
+# Downloaded model files
+*.task
+*.tflite
+*.onnx
+models/
+
+# Personal reference images for the vision step
+reference_thumbnails/
+
+# Secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/

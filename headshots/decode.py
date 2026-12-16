@@ -1,0 +1,145 @@
+"""All video decoding. Every read is an ffmpeg pipe, and every frame is
+identified by its timestamp in seconds from the start of the file."""
+
+import queue
+import re
+import shutil
+import subprocess
+import threading
+from collections import deque
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from .config import DecodeConfig
+
+if TYPE_CHECKING:
+    from .probe import VideoInfo
+
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
+# Tolerance, as a fraction of one sampling interval, for a frame that sits
+# exactly on an interval boundary but whose timestamp was rounded down.
+_BOUNDARY_EPS = 0.001
+
+_SHOWINFO_PTS = re.compile(r"Parsed_showinfo.*\bpts:\s*(-?\d+)")
+
+
+class DecodeError(Exception):
+    pass
+
+
+def missing_tools() -> list[str]:
+    return [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
+
+
+def _input_args(info: "VideoInfo", cfg: DecodeConfig, seek: float) -> list[str]:
+    args = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats"]
+    if cfg.hwaccel != "none":
+        args += ["-hwaccel", cfg.hwaccel]
+    if seek > 0:
+        args += ["-ss", f"{seek:.6f}"]
+    return args + ["-i", info.path, "-map", "0:v:0", "-an", "-sn", "-dn"]
+
+
+def _to_rgb(info: "VideoInfo", cfg: DecodeConfig, width: int, height: int) -> str:
+    """Filters that scale to width x height and convert to 8-bit RGB."""
+    if info.color_transfer in HDR_TRANSFERS:
+        return (
+            f"zscale=w={width}:h={height}:t=linear:npl={cfg.hdr_peak_nits},format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=gbr:r=full,format=gbrp,format=rgb24"
+        )
+    # Untagged video would otherwise be read as BT.601, which shifts HD colors.
+    matrix = ""
+    if info.color_space in (None, "unknown"):
+        matrix = ":in_color_matrix=" + ("bt709" if info.height >= 720 else "bt601")
+    return f"scale={width}:{height}:flags=area{matrix},format=rgb24"
+
+
+def read_frame(info: "VideoInfo", cfg: DecodeConfig, t: float) -> np.ndarray | None:
+    """One full-resolution RGB frame at or just after t. None if there is none."""
+    cmd = _input_args(info, cfg, t) + [
+        "-loglevel", "error",
+        "-vf", _to_rgb(info, cfg, info.width, info.height),
+        "-frames:v", "1", "-f", "rawvideo", "pipe:1",
+    ]  # fmt: skip
+    out = subprocess.run(cmd, check=False, capture_output=True)
+    size = info.width * info.height * 3
+    if len(out.stdout) < size:
+        if out.returncode != 0:
+            raise DecodeError(out.stderr.decode(errors="replace").strip()[-800:])
+        return None
+    return np.frombuffer(out.stdout, np.uint8, size).reshape(info.height, info.width, 3)
+
+
+def next_interval(t: float, fps: float) -> int:
+    """Index of the first sampling interval after the one that contains t."""
+    return int(np.floor(t * fps + _BOUNDARY_EPS)) + 1
+
+
+def stream_frames(
+    info: "VideoInfo",
+    cfg: DecodeConfig,
+    fps: float,
+    width: int,
+    height: int,
+    first_interval: int = 0,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield (timestamp, RGB frame) for the first frame in each 1/fps interval.
+
+    Intervals are counted from the start of the file, so a stream that starts
+    at first_interval picks the same frames as one that ran from the beginning.
+    Variable frame rates need no special handling: an interval with no frame in
+    it is skipped, and the reported timestamp is always the frame's own.
+    """
+    # Seek to a whole second before the first wanted interval. A whole number
+    # keeps the offset exact when it is added back to the timestamps.
+    seek = max(0, int(first_interval / fps) - 1)
+    pos = f"((t+{seek})*{fps}+{_BOUNDARY_EPS})"
+    prev = f"((prev_selected_t+{seek})*{fps}+{_BOUNDARY_EPS})"
+    select = f"gte({pos},{first_interval})*(isnan(prev_selected_t)+gt(floor({pos}),floor({prev})))"
+    filters = ",".join([
+        "settb=1/1000000",
+        f"select='{select}'",
+        _to_rgb(info, cfg, width, height),
+        "showinfo=checksum=0",
+    ])  # fmt: skip
+    cmd = _input_args(info, cfg, seek) + [
+        "-loglevel", "info", "-vf", filters,
+        "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
+    ]  # fmt: skip
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    timestamps: queue.Queue[float | None] = queue.Queue()
+    log: deque[str] = deque(maxlen=12)
+
+    def read_log() -> None:
+        for raw in proc.stderr:
+            line = raw.decode(errors="replace").rstrip()
+            if m := _SHOWINFO_PTS.search(line):
+                timestamps.put(round(int(m.group(1)) / 1e6 + seek, 6))
+            elif "Parsed_showinfo" not in line:
+                log.append(line)
+        timestamps.put(None)
+
+    reader = threading.Thread(target=read_log, daemon=True)
+    reader.start()
+    size = width * height * 3
+    try:
+        while len(buf := proc.stdout.read(size)) == size:
+            t = timestamps.get()
+            if t is None:
+                raise DecodeError("ffmpeg delivered a frame without a timestamp")
+            yield t, np.frombuffer(buf, np.uint8).reshape(height, width, 3)
+        if proc.wait() != 0:
+            reader.join()
+            raise DecodeError("ffmpeg failed:\n" + "\n".join(log))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        reader.join()
+        proc.stdout.close()
+        proc.stderr.close()

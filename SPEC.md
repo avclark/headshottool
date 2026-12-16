@@ -1,0 +1,223 @@
+# Headshot picker: build spec
+
+Dec 15, 2026 · @Adam Clark
+
+## Goal and scope
+
+A command-line tool that takes one or more video files and returns the best headshot frames of each person for use in YouTube thumbnails. "Best" means expressive, sharp, flattering, and varied. It is a fresh Python project, not a patch of the old SmileYoureOnCandidCamera2 repo.
+
+Version 1 covers:
+
+- **Long, large files.** Episodes run 30 to 90 minutes, in files of 10 to 30 GB or more, up to 4K. This is the normal case and every design choice assumes it.
+- **Mixed sources.** Riverside exports (often variable frame rate) and local recordings from high-quality cameras (high bitrate, possibly 10-bit, H.264, HEVC, or ProRes).
+- **Isolated files.** One person per file, several files per run.
+- **Shared-frame files.** Two to four people in one shot, such as two people on a couch. Each person gets their own set of picks.
+- A fixed number of results per person (default 15), always returned, ranked best first.
+- Full-resolution frame, a padded head-and-shoulders crop, a contact sheet, and a metadata file.
+- Runs on an Apple Silicon Mac. Local processing for everything except the optional final ranking step.
+
+Version 1 does not cover:
+
+- Switched multicam programs with grids or picture-in-picture as an acceptance target. The grouping method should handle them, but they are untested.
+- Any web or desktop interface.
+- Emotion labels. The tool measures facial movement, not named emotions.
+
+One design rule carries through the whole build: the unit of work is a **face track**, meaning one person's sampled faces across one video. An isolated file produces one track. A shared-frame file produces one track per person. Every stage after grouping takes tracks as input and never assumes a file holds one person.
+
+## Command-line interface and output
+
+The tool is invoked as `headshots` with one or more video paths. Each file is processed on its own, and the tool works out whether it holds one person or several.
+
+```
+headshots host.mp4 guest.mp4 --out ./picks --count 15
+headshots couch_episode.mp4 --people 2
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--out` | `./headshots_out` | Output folder |
+| `--count` | 15 | Final headshots per person. Always returned if the video has that many usable frames |
+| `--people` | auto | Number of people in the file. Optional, but it makes grouping more reliable on shared-frame files |
+| `--fps` | 3 | Frames analyzed per second of video |
+| `--no-vlm` | off | Skip the vision-model ranking and use local scores only |
+| `--candidates` | 48 | Candidates per person sent to the vision model |
+| `--format` | `png` | `png` or `jpg` |
+| `--debug` | off | Also write the expressiveness curve and rejected-frame counts |
+
+Output layout:
+
+```
+picks/
+  host/                          isolated file: one folder
+    01_00-31-12.png              full frame, rank then timestamp
+    01_00-31-12_crop.png         padded head-and-shoulders crop
+    ...
+    contact_sheet.jpg            all picks in a grid, with rank and timestamp
+    picks.json                   per pick: rank, timestamp, face size in pixels, local scores, top blendshapes, vision-model note
+  couch_episode/                 shared-frame file: one folder per person
+    people.jpg                   one labelled face per person, to tell the folders apart
+    person_1/
+    person_2/
+```
+
+File names start with the rank so the folder sorts best first, followed by the timestamp (hours-minutes-seconds) so the moment is easy to find in an editing timeline. The crop adds 60% padding around the face box and is clamped to the frame edges.
+
+While running, show a progress bar with percent done, speed relative to real time, and time remaining. At the end, print a summary per file: source resolution and codec, analysis resolution, people found, frames analyzed, rejections by reason, candidates, final picks, and elapsed time.
+
+## Pipeline
+
+Eight stages run in order for each input file. The source is analyzed at reduced resolution and touched at full resolution only for the short windows around final candidates. That split is what makes 30 GB, 90-minute files practical.
+
+1. **Probe.** Read duration, resolution, frame rate, codec, bit depth, and rotation with `ffprobe`. Decode about 40 frames spread across the file at full resolution and detect faces. Record how many people appear and the typical face height in pixels. Choose an analysis scale that puts the typical face near 256 px tall, never above source resolution. A 4K close-up gets a large downscale. A 4K wide couch shot gets little or none.
+2. **Analyze.** Make one sequential pass through `ffmpeg` with hardware decoding, delivering frames at `--fps` and the analysis scale. Run MediaPipe Face Landmarker on each frame with blendshapes and the transformation matrix on, and a face limit of 6. Store one record per face per frame: timestamp, face box, 52 blendshape scores, head pose, and sharpness. Append records to the cache as they are produced. Never hold more than a small batch of frames in memory.
+3. **Group into tracks.** Assign every face record to a person. See the next section.
+4. **Reject.** Drop records that fail a hard rule. Count rejections by reason, per track.
+5. **Baseline and score.** Compute each person's neutral face for this video, then score every surviving record by how far it departs from that neutral.
+6. **Find moments.** Smooth each track's score over time and take its local peaks, with a minimum time gap between peaks.
+7. **Refine at full resolution.** For each peak, seek to its timestamp in the source and decode about half a second each side at full resolution and full frame rate. Re-run the landmarker on the person's face region and keep the frame with the best combined sharpness and score. These short windows are the only full-resolution decoding in the run. Cache the chosen frames.
+8. **Diversify, rank, and write.** Cluster candidates by blendshape vector and pick across clusters. Rank with the vision model, or by local score with `--no-vlm`. Write the top `--count` per person.
+
+Selection is always by rank, never by a pass/fail threshold on expressiveness. If a track has fewer usable frames than `--count`, return what exists and say so in the summary.
+
+Frames are identified by timestamp everywhere, never by frame number, because Riverside files often have a variable frame rate.
+
+## Grouping people into tracks
+
+Grouping decides which face belongs to which person. It runs on every file, and on an isolated file it reduces to a single track.
+
+- **Tracklets.** Link face boxes from one sample to the next by overlap. A tracklet ends when the face is lost or the shot changes. In a fixed couch shot each person is usually one long tracklet.
+- **Embeddings.** For each tracklet, compute a face embedding on a handful of its sharpest, most frontal samples and average them.
+- **Merging.** Cluster tracklet embeddings into people. `--people` fixes the number of clusters. Without it, choose the number automatically and drop clusters that cover under 2% of samples, which removes passers-by, photos on a wall, and false detections.
+- **Isolated files.** When the probe finds one person, keep the dominant cluster and discard the rest.
+- **Embedding model.** Use a face-embedding model whose license permits commercial use. First choice is OpenCV's SFace through `cv2.FaceRecognizerSF`, because OpenCV is already a dependency. Confirm the license at build time; several popular pretrained face models are released for non-commercial research only.
+- **Labels.** People are named `person_1`, `person_2` in order of screen position, left to right. Write `people.jpg` with one clear face per label.
+
+Embeddings are used only to group faces within one video. They are not matched against names, other videos, or any outside source, and they are not kept beyond the run's cache.
+
+Two things differ in shared-frame footage and the scoring rules account for both: people turn toward each other instead of the camera, and faces are smaller. A face in a 4K wide shot may be 250 to 400 px tall, against 1,000 px or more in an isolated close-up. Report face height for every pick and print a warning when a track's median is under 300 px, because those headshots will be soft when enlarged.
+
+## Scoring details
+
+All numbers below are starting values. Put them in one config file so they can be tuned against real footage without touching code.
+
+### Hard rejection rules
+
+| Rule | Starting threshold | Why |
+| --- | --- | --- |
+| Blink | either `eyeBlink` blendshape above 0.4 | Closed and half-closed eyes ruin a thumbnail |
+| Head turned | yaw beyond 30 degrees, pitch beyond 20 degrees | Thumbnails need a mostly frontal face |
+| Face too small | face height under 160 px at source resolution | Crop would be too soft to use |
+| Blur | sharpness below the track's own 30th percentile | Relative to the track, so it adapts to each camera and each seat |
+| Cut off or covered | face box touches the frame edge or overlaps another face box | Partial faces and one person in front of another |
+
+All rules apply per track. Sharpness is measured on the face crop: at analysis scale in stage 2 for ranking, and at source resolution in stage 7 for the final choice.
+
+**Gaze is a penalty, not a rejection.** Riverside guests look at their screen and couch guests look at each other, so a hard gaze rule would discard most of the footage. Frames with eyes toward the camera score higher.
+
+**Automatic relaxation.** If fewer than 4 times `--count` records survive for a track, widen the yaw limit in 5 degree steps up to 45 degrees and re-run rejection. Report the final limit in the summary. People on a couch spend most of the conversation turned toward each other, and a three-quarter view is acceptable when frontal frames are scarce.
+
+### Baseline and expressiveness
+
+- **Baseline:** the per-blendshape median across all surviving frames of the track. People spend most of a podcast near neutral, so the median is the resting face.
+- **Spread:** the per-blendshape interquartile range across the track, floored at a small value to avoid dividing by near zero.
+- **Expressiveness:** for each frame, the weighted sum of positive deviations from baseline, each divided by spread. Weight the blendshapes that read at thumbnail size higher: smile, jaw open, brow raise, brow down, eye wide, cheek squint. Weight blink and gaze at zero.
+- **Speech penalty:** mid-word mouth shapes score high on jaw and lip movement but look bad. Subtract a penalty when `mouthFunnel` or `mouthPucker` is high, and when jaw openness is changing fast between neighbouring samples.
+
+### Peaks and variety
+
+- Smooth expressiveness with a window of about 1 second before peak finding.
+- Minimum 5 seconds between candidates, so one long laugh yields one candidate.
+- Cluster candidate blendshape vectors with k-means, k near 6. Fill the candidate list round-robin across clusters, best score first within each cluster.
+- Always include the 4 highest-scoring frames regardless of cluster.
+
+### Local final score
+
+Used for ordering candidates and as the full ranking under `--no-vlm`: 55% expressiveness, 20% sharpness, 15% frontality (head pose and gaze), 10% face size relative to the track's largest. Each is scaled 0 to 1 within the track. The face-size term matters when framing changes during a file, so tighter shots win over wider ones of the same moment.
+
+## Vision-model ranking
+
+A vision model makes the final ordering because it catches what the local scores cannot: awkward mid-word mouths, unflattering angles, dead eyes, a hand crossing the face.
+
+- **Provider:** Anthropic API through the official Python SDK, key read from `ANTHROPIC_API_KEY`. The model name lives in the config file. Check the current Anthropic docs for the model ID and image limits at build time; do not hard-code one from memory.
+- **Input:** the candidate crops for one person, downsized to about 512 px on the long side, each labelled with an index number. Send them in batches of 12 to 16 images per request.
+- **Ask:** for each image, a score from 1 to 10 as a YouTube thumbnail headshot, a one-line reason, a short expression tag (for example laughing, surprised, skeptical, thoughtful, intense), and a reject flag for eyes half-closed, mid-word mouth, motion blur, or obstruction.
+- **Output:** strict JSON, validated. On a malformed response, retry once, then fall back to local scores for that batch.
+- **Cross-batch fairness:** scores from different batches are not directly comparable. After the first pass, send the top `--count` plus the next 5 together in a final request that returns a single ranked order.
+- **Final selection:** take the ranked order, drop rejects, and apply one variety rule: no more than a third of the final picks may share an expression tag, as long as alternatives exist.
+- **Taste examples:** if a folder `./reference_thumbnails` exists, include up to 5 images from it in each request as examples of the style wanted. This is the main tuning lever when the model's picks do not match the user's taste.
+
+If no API key is set, print one line saying ranking used local scores, and continue. The tool must work fully offline with `--no-vlm`.
+
+Only cropped candidate frames leave the machine, never the video.
+
+## Code structure and dependencies
+
+Python 3.11, packaged with a `pyproject.toml` that installs a `headshots` console command.
+
+| Module | Responsibility |
+| --- | --- |
+| `cli.py` | Argument parsing, per-file loop, progress display, summary output |
+| `config.py` | All thresholds, weights, and the model name, loaded from `config.toml` with defaults |
+| `probe.py` | `ffprobe` metadata, sample-frame face check, analysis scale choice |
+| `decode.py` | `ffmpeg` pipes: the sequential analysis stream, and full-resolution window reads by timestamp |
+| `landmarks.py` | MediaPipe Face Landmarker wrapper; returns blendshapes, pose, face box per face |
+| `grouping.py` | Tracklets, face embeddings, clustering into people |
+| `tracks.py` | The `FaceTrack` and `FaceRecord` data classes and the on-disk cache |
+| `quality.py` | Rejection rules, automatic relaxation, sharpness |
+| `scoring.py` | Baseline, expressiveness, speech penalty, local final score |
+| `selection.py` | Peak finding, time-gap rule, full-resolution refinement, clustering, candidate list |
+| `vlm_rank.py` | Vision-model requests, JSON validation, fallback |
+| `output.py` | Frame and crop writing, contact sheet, `people.jpg`, `picks.json` |
+
+Python dependencies: `mediapipe`, `opencv-python`, `numpy`, `scipy` (peak finding), `scikit-learn` (clustering), `Pillow` (contact sheet), `tqdm` (progress), `anthropic`. No PyTorch, no Hugging Face models, no web framework.
+
+System dependency: `ffmpeg` and `ffprobe`, installed with Homebrew. Check for both at startup and exit with a clear message if either is missing.
+
+Implementation rules:
+
+- All video decoding goes through `ffmpeg`, with VideoToolbox hardware decoding where the codec supports it and a software fallback. Do not use OpenCV's `VideoCapture`.
+- Address frames by timestamp. Assume variable frame rate.
+- Honor rotation metadata. Convert 10-bit and HDR sources to 8-bit sRGB for analysis and for output. Footage shot in a log profile is written as it is, with a note in the summary.
+- Memory use stays flat regardless of file length. Stream frames, write records to the cache as they arrive, and never build a list of decoded frames.
+- The analysis cache is resumable. An interrupted run picks up where it stopped, and a re-run with different thresholds skips stages 1 and 2 entirely.
+- Key the cache on file path, size, and modified time, so a changed source is re-analyzed.
+- No caching of model results keyed on image content.
+- Download the `face_landmarker.task` model and the embedding model on first run into a cache folder and reuse them.
+
+## Acceptance checks
+
+Version 1 is done when all of these hold across three real files: a Riverside isolated track, a local high-bitrate 4K isolated file of 60 minutes or more, and a shared-frame couch file.
+
+- [ ] Each person gets exactly `--count` picks, or fewer with a stated reason.
+- [ ] No pick has closed or half-closed eyes.
+- [ ] No two picks for the same person are within 5 seconds of each other.
+- [ ] Each person's picks include at least 3 distinct expression tags.
+- [ ] A 90-minute, 30 GB, 4K file completes without error, with memory under 4 GB throughout.
+- [ ] The analysis pass runs at least 3 times faster than real time on Apple Silicon. If it does not, the summary states the measured speed and whether decoding or the landmarker is the bottleneck.
+- [ ] A run interrupted partway through analysis resumes from the cache.
+- [ ] A re-run with changed thresholds skips analysis and finishes in under 2 minutes.
+- [ ] For the Riverside file, each saved frame matches the video at its stated timestamp when checked in a player.
+- [ ] For the couch file, each person has their own folder, `people.jpg` is correct, and no pick shows the wrong person as its subject.
+- [ ] `--no-vlm` completes with no network access.
+- [ ] Unit tests cover the rejection rules, relaxation, baseline scoring, time-gap rule, tracklet linking, and JSON validation, using saved records and no video.
+
+The quality test is a human one, per person: the user picks their own top 10 from the contact sheet of all candidates, and at least 6 of those appear in the tool's top 15. Below that, tune the weights and the vision prompt before adding features.
+
+## Later versions
+
+- **Switched multicam.** Validate on edited programs that cut between solo shots, side-by-sides, and grids. Tracklets and embeddings already cover the mechanics. The limit is resolution: a face in a 1080p grid tile has too few pixels for a good headshot, and no code change fixes that.
+- **Interface.** A simple picker over the contact sheet and `picks.json`, built only after the command-line output is trusted.
+- **Batch runs.** A folder of episodes processed unattended, one output folder each.
+
+## Build order
+
+Build in these steps and stop to review output after each one. Develop against 15-minute clips and run the full-length files at each review.
+
+1. Project skeleton, config, CLI, probe, and the analysis pass with its cache. Store every face in every frame from the start. Deliverable: for one isolated file and the couch file, a summary showing source resolution, chosen analysis scale, people seen, and speed relative to real time.
+2. Rejection rules and scoring on isolated files, with `--debug` writing the expressiveness curve as an image. Review: do the peaks line up with real moments in the video?
+3. Peak finding, full-resolution refinement, variety selection, and output writing with `--no-vlm`. Review: the first contact sheet from an isolated file.
+4. Grouping for shared-frame files. Review: `people.jpg` and one contact sheet per person from the couch file.
+5. Vision-model ranking and the reference-thumbnails option. Review: compare ranked output against the step 3 and step 4 contact sheets.
+6. Tests, a timed run on a 90-minute file, and a README with install and usage.
+
+Steps 2 and 3 decide the quality of the picks, and they come before grouping on purpose. Scoring has to be right on the simple case first, so that a bad result on the couch file can be traced to grouping and not to scoring.

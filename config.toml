@@ -1,0 +1,37 @@
+# All thresholds, weights, and model names. Command-line flags override [run].
+# Relative paths are resolved from the folder this file is in.
+
+[run]
+out = "./headshots_out"     # relative to where the command is run
+count = 15                  # final headshots per person
+people = 0                  # people per file; 0 means work it out
+fps = 3.0                   # frames analyzed per second of video
+candidates = 48             # candidates per person sent to the vision model
+format = "png"              # png or jpg
+
+[paths]
+cache_dir = ".cache"
+models_dir = "models"
+
+[decode]
+hwaccel = "videotoolbox"    # videotoolbox or none; ffmpeg falls back to software
+                            # by itself when the codec is not supported
+hdr_peak_nits = 100.0       # reference white when tone-mapping HDR to SDR
+
+[probe]
+sample_frames = 40          # full-resolution frames checked before analysis
+parallel_reads = 4          # ffmpeg processes reading those frames at once
+target_face_px = 256        # analysis scale puts the typical face at this height
+min_presence = 0.2          # N people are counted when N faces appear together in
+                            # at least this share of the frames that have a face
+
+[landmarker]
+model_url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+model_sha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+max_faces = 6
+min_detection_confidence = 0.5
+min_presence_confidence = 0.5
+
+[analysis]
+flush_every_frames = 30     # records written to disk at least this often
+short_read_warning_s = 5.0  # warn when decoding ends this far before the end

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "headshots"
+version = "0.1.0"
+description = "Pick the best headshot frames of each person from long video files"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "mediapipe>=1.4",
+    # mediapipe depends on the contrib build. Installing opencv-python as well
+    # would put two copies of cv2 in the same folder.
+    "opencv-contrib-python",
+    "numpy",
+    "tqdm",
+]
+
+[project.scripts]
+headshots = "headshots.cli:main"
+
+[tool.setuptools]
+packages = ["headshots"]
