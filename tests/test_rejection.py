@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from headshots.quality import reject, reject_with_relaxation
+from headshots.quality import find_blink_limit, reject, reject_with_relaxation
 
 
 def failing(track, cfg, yaw=None):
@@ -16,9 +16,18 @@ def test_clean_track_is_kept_whole(clean, cfg):
 
 @pytest.mark.parametrize("side", ["Left", "Right"])
 def test_blink_in_either_eye(clean, cfg, side):
-    limit = cfg.rejection.max_blink
-    clean.shape(f"eyeBlink{side}")[[3, 4]] = limit + 0.01, limit
+    limit = 0.2 + cfg.rejection.blink_margin  # at rest the eyes read 0.2
+    clean.shape(f"eyeBlink{side}")[[3, 4]] = limit + 0.01, limit - 0.01
     assert failing(clean, cfg) == {"blink": [3]}
+
+
+def test_blink_limit_follows_the_resting_level_up_to_the_ceiling(clean, cfg):
+    cfg.rejection.blink_margin, cfg.rejection.blink_ceiling = 0.1, 0.4
+    for resting, limit in ((0.1, 0.2), (0.25, 0.35), (0.35, 0.4)):
+        for side in ("Left", "Right"):
+            clean.shape(f"eyeBlink{side}")[:] = resting
+        clean.shape("eyeBlinkLeft")[:20] = 0.9  # blinks do not move it
+        assert find_blink_limit(clean, cfg.rejection) == pytest.approx(limit)
 
 
 def test_head_turned_either_way(clean, cfg):
@@ -40,12 +49,16 @@ def test_cut_off_at_each_edge(clean, cfg, box):
 
 
 def test_blur_is_relative_to_the_track(clean, cfg):
-    cfg.rejection.min_sharpness_percentile = 30
-    clean.sharpness[:] = np.arange(len(clean))
-    first = reject(clean, cfg.rejection, 30).reasons["blur"]
-    assert first.mean() == pytest.approx(0.30, abs=0.01)
+    ratio = cfg.rejection.min_sharpness_ratio
+    clean.sharpness[[5, 6]] = 100 * ratio - 1, 100 * ratio + 1
+    assert failing(clean, cfg) == {"blur": [5]}
     clean.sharpness *= 1000  # a sharper camera changes nothing
-    assert (reject(clean, cfg.rejection, 30).reasons["blur"] == first).all()
+    assert failing(clean, cfg) == {"blur": [5]}
+
+
+def test_evenly_sharp_track_loses_nothing_to_blur(clean, cfg):
+    clean.sharpness[:] = np.linspace(90, 110, len(clean))
+    assert failing(clean, cfg) == {}
 
 
 def test_only_counts_records_no_other_rule_rejects(clean, cfg):
@@ -56,10 +69,10 @@ def test_only_counts_records_no_other_rule_rejects(clean, cfg):
     assert (~result.keep).sum() == 3
 
 
-def test_real_records_match_the_thresholds(track, cfg):
+def test_kept_records_are_within_the_thresholds(track, cfg):
     result = reject(track, cfg.rejection, cfg.rejection.max_yaw)
     assert 0 < result.keep.sum() < len(track)
-    assert track.blink[result.keep].max() <= cfg.rejection.max_blink
+    assert track.blink[result.keep].max() <= result.blink_limit
     assert np.abs(track.yaw[result.keep]).max() <= cfg.rejection.max_yaw
     assert np.abs(track.pitch[result.keep]).max() <= cfg.rejection.max_pitch
 

@@ -1,14 +1,16 @@
 import numpy as np
 import pytest
 
-from headshots.scoring import feature, score, speech_penalty
+from headshots.scoring import feature, score
 from headshots.selection import find_peaks, smooth, usable_curve
 
 
 @pytest.fixture
 def resting(clean):
-    """A person at rest: smile wavers around 0.3, everything else is still."""
+    """A person at rest, mouth shut: smile wavers around 0.3, the rest is still."""
     clean.blendshapes[:] = 0.1
+    for name in ("jawOpen", "mouthUpperUpLeft", "mouthUpperUpRight"):
+        clean.shape(name)[:] = 0
     smile = 0.3 + 0.1 * np.sin(np.arange(len(clean)))
     for side in ("Left", "Right"):
         clean.shape(f"mouthSmile{side}")[:] = smile
@@ -22,23 +24,23 @@ def everything(track):
 def test_baseline_is_the_median_of_kept_records(track, cfg):
     keep = np.arange(len(track)) % 2 == 0
     scores = score(track, keep, cfg.scoring)
-    assert scores.baseline == pytest.approx(np.median(track.blendshapes[keep], axis=0))
+    assert scores.neutral.baseline == pytest.approx(np.median(track.blendshapes[keep], axis=0))
 
 
 def test_rejected_records_do_not_move_the_baseline(resting, cfg):
     keep = everything(resting)
     keep[:50] = False
-    before = score(resting, keep, cfg.scoring).baseline
+    before = score(resting, keep, cfg.scoring).neutral.baseline
     resting.blendshapes[:50] = 1.0
-    assert (score(resting, keep, cfg.scoring).baseline == before).all()
+    assert (score(resting, keep, cfg.scoring).neutral.baseline == before).all()
 
 
 def test_spread_is_floored(resting, cfg):
     scores = score(resting, everything(resting), cfg.scoring)
-    assert scores.spread.min() == cfg.scoring.min_spread
+    assert scores.neutral.spread.min() == cfg.scoring.min_spread
     smile = resting.blendshape_names.index("mouthSmileLeft")
     q1, q3 = np.percentile(resting.shape("mouthSmileLeft"), [25, 75])
-    assert scores.spread[smile] == pytest.approx(q3 - q1)
+    assert scores.neutral.spread[smile] == pytest.approx(q3 - q1)
 
 
 def test_departure_from_neutral_scores_higher_and_less_than_neutral_scores_zero(resting, cfg):
@@ -72,13 +74,13 @@ def test_dead_channel_is_excluded_per_track(resting, cfg):
     resting.shape("eyeWideLeft")[:] = 0.1 + wave * limit  # 5th to 95th: 0.9 of the limit
     resting.shape("eyeWideRight")[:] = 0.1 + wave * limit * 2
     scores = score(resting, keep, cfg.scoring)
-    assert "eyeWideLeft" in scores.excluded
-    assert "eyeWideRight" not in scores.excluded
+    assert "eyeWideLeft" in scores.neutral.excluded
+    assert "eyeWideRight" not in scores.neutral.excluded
     assert (scores.contributions[:, resting.blendshape_names.index("eyeWideLeft")] == 0).all()
 
 
-def test_cheek_squint_is_dead_in_real_records(track, cfg):
-    excluded = score(track, everything(track), cfg.scoring).excluded
+def test_still_channels_are_dead(track, cfg):
+    excluded = score(track, everything(track), cfg.scoring).neutral.excluded
     assert {"cheekSquintLeft", "cheekSquintRight", "eyeWideLeft"} <= set(excluded)
     assert "mouthSmileLeft" not in excluded
 
@@ -89,17 +91,58 @@ def test_left_and_right_share_one_weight():
     assert feature("browInnerUp") == "browInnerUp"
 
 
-def test_speech_penalty(resting, cfg):
-    s = cfg.scoring
-    resting.shape("mouthFunnel")[:] = resting.shape("mouthPucker")[:] = 0
-    resting.shape("mouthPucker")[5] = s.shape_full
-    resting.shape("jawOpen")[:] = 0
-    resting.shape("jawOpen")[50] = 1  # opens and shuts
-    resting.shape("jawOpen")[100:] = 1  # opens and stays open
-    penalty = speech_penalty(resting, s)
-    assert penalty[5] == pytest.approx(s.shape_penalty)
-    assert penalty[50] == pytest.approx(s.jaw_penalty)
-    assert penalty[50] > 0 and penalty[110] == 0
+def both(track, name, where, value):
+    for side in ("Left", "Right"):
+        track.shape(f"{name}{side}")[where] = value
+
+
+def test_open_jaw_counts_only_with_a_smile_or_raised_brows(resting, cfg):
+    jaw = resting.blendshape_names.index("jawOpen")
+    resting.blendshapes[10:40, jaw] = 0.6
+    both(resting, "mouthSmile", slice(10, 30), 0.0)
+    both(resting, "mouthSmile", slice(30, 40), 0.9)
+    resting.shape("browInnerUp")[20:30] = 0.8
+    parts = score(resting, everything(resting), cfg.scoring).contributions[:, jaw]
+    assert (parts[10:20] == 0).all()
+    assert (parts[20:40] > 0).all()
+
+
+def test_raised_upper_lip_counts_only_with_a_smile(resting, cfg):
+    lip = resting.blendshape_names.index("mouthUpperUpLeft")
+    both(resting, "mouthUpperUp", slice(10, 30), 0.6)
+    both(resting, "mouthSmile", slice(10, 20), 0.0)
+    both(resting, "mouthSmile", slice(20, 30), 0.9)
+    parts = score(resting, everything(resting), cfg.scoring).contributions[:, lip]
+    assert (parts[10:20] == 0).all() and (parts[20:30] > 0).all()
+
+
+@pytest.fixture
+def talker(resting):
+    """Mouth opening and closing on every sample from 60 to 120, otherwise shut."""
+    resting.shape("jawOpen")[60:120:2] = 0.8
+    return resting
+
+
+def test_talking_penalty_needs_movement_and_an_open_mouth(talker, cfg):
+    talker.shape("jawOpen")[200:] = 0.8  # opens and stays open
+    penalty = score(talker, everything(talker), cfg.scoring).penalty
+    assert penalty[90] == pytest.approx(cfg.scoring.talk_penalty)
+    assert penalty[91] == 0  # same movement, mouth shut
+    assert penalty[220] == 0  # open, not moving
+
+
+def test_grin_is_not_talking_but_a_wide_mouth_is(talker, cfg):
+    both(talker, "mouthSmile", slice(60, 120), 0.9)
+    assert score(talker, everything(talker), cfg.scoring).penalty[90] > 0
+    both(talker, "mouthUpperUp", slice(60, 120), 0.6)
+    assert score(talker, everything(talker), cfg.scoring).penalty[90] == 0
+
+
+def test_movement_across_a_hole_in_the_samples_is_not_talking(talker, cfg):
+    talker.shape("jawOpen")[:] = 0
+    talker.shape("jawOpen")[100:] = 0.8
+    talker.t[100:] += 10
+    assert score(talker, everything(talker), cfg.scoring).penalty[100] == 0
 
 
 def test_final_score_is_nan_only_for_rejected_records(track, cfg):

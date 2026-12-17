@@ -125,18 +125,17 @@ All numbers below are starting values. Put them in one config file so they can b
 
 | Rule | Starting threshold | Why |
 | --- | --- | --- |
-| Blink | either `eyeBlink` blendshape above 0.4 (under review, see below) | Closed and half-closed eyes ruin a thumbnail |
+| Blink | either `eyeBlink` blendshape more than 0.145 above the person's resting level, or above 0.4 whatever the resting level | Closed and half-closed eyes ruin a thumbnail, and open eyes read differently from person to person |
 | Head turned | yaw beyond 30 degrees, pitch beyond 20 degrees | Thumbnails need a mostly frontal face |
 | Face too small | face height under 160 px at source resolution | Crop would be too soft to use |
-| Blur | sharpness below the track's own 30th percentile (under review, see below) | Relative to the track, so it adapts to each camera and each seat |
+| Blur | sharpness below 0.6 of the track's own median | Relative to the track, so it adapts to each camera and each seat, without always rejecting a fixed share |
 | Cut off or covered | face box touches the frame edge or overlaps another landmarked face box | Partial faces and one person in front of another |
 
 All rules apply per track. Sharpness is measured on the face crop: at analysis scale in stage 2 for ranking, and at source resolution in stage 7 for the final choice.
 
-**Under review after step 2.** Both thresholds are still at their starting values.
+**Blink limit.** The resting level is the median, over the whole track, of the more closed eye. The margin was set so the limit lands at 0.33 on the first isolated clip (resting level 0.185), where the eyes start to look lowered. On the second clip the resting level is 0.250 and the limit lands at 0.395. `blink.jpg` marks the limit.
 
-- *Blur.* On both isolated clips the 30th percentile sits at about 0.9 of the track's median sharpness, so it rejects frames that look sharp. It removed about 45% of the most expressive frames that passed the blink, yaw, and pitch rules. Visible softness starts near 0.6 of the median, which is about the 10th percentile.
-- *Blink.* On both clips the eyes look lowered or heavy from about 0.33, below the 0.4 limit.
+**Blur ratio.** A percentile rejects the same share of every file however sharp it is. At the 30th percentile it removed about 45% of the most expressive usable frames on both clips, most of them sharp. The ratio rejects 293 of 2,701 frames on the first clip and 156 of 2,673 on the second.
 
 **Gaze is a penalty, not a rejection.** Riverside guests look at their screen and couch guests look at each other, so a hard gaze rule would discard most of the footage. Frames with eyes toward the camera score higher.
 
@@ -147,8 +146,12 @@ All rules apply per track. Sharpness is measured on the face crop: at analysis s
 - **Baseline:** the per-blendshape median across all surviving frames of the track. People spend most of a podcast near neutral, so the median is the resting face.
 - **Dead channels:** a blendshape whose 5th to 95th percentile range over the whole track is under 0.02 is left out of scoring for that track, so dividing by a floored spread never amplifies noise. `--debug` lists them. On all clips so far `cheekSquint`, `noseSneer`, and `cheekPuff` are dead, and `eyeWide` is dead on both isolated clips.
 - **Spread:** the per-blendshape interquartile range across the track's surviving frames, floored at 0.1. With a lower floor, a movement the person rarely makes outweighs everything else.
-- **Expressiveness:** for each frame, the weighted sum of positive deviations from baseline, each divided by spread. Weight the blendshapes that read at thumbnail size higher: smile, jaw open, brow raise, brow down, eye wide. Left and right blendshapes share one weight. Weight blink and gaze at zero.
-- **Speech penalty:** mid-word mouth shapes score high on jaw and lip movement but look bad. Subtract a penalty when `mouthFunnel` or `mouthPucker` is high, and when jaw openness is changing fast between neighbouring samples. In practice `mouthFunnel` never passed 0.10 on either isolated clip, so `mouthPucker` and the jaw do the work.
+- **Expressiveness:** for each frame, the weighted sum of positive deviations from baseline, each divided by spread. Weight the blendshapes that read at thumbnail size higher: smile, raised upper lip, jaw open, brow raise, brow down, eye wide. Left and right blendshapes share one weight. Weight blink and gaze at zero.
+- **Combinations:** two channels add nothing alone, because on their own they are speech. Both are scaled by how far another movement is above the person's baseline, from 0 at baseline to 1 at its maximum.
+  - `jawOpen` counts times the larger of smile and brow raise. An open mouth with a smile is a laugh, and with raised brows it is surprise.
+  - `mouthUpperUp` counts times smile. Speech pushes `mouthSmile` as high as a real smile does, but only a grin or a laugh lifts the upper lip: 0.3 to 0.7 in real grins on both isolated clips, under 0.1 in mid-word frames.
+- **Talking penalty:** up to 3 points when the mouth is moving and open and not grinning, all three scaled from 0 to 1 and multiplied. Moving is the change of all mouth channels between neighbouring samples, per second, averaged over 1 second. Open is `jawOpen` from 0.05 to 0.25. Grinning is `mouthUpperUp` from 0.05 to 0.3 while smiling. Movement alone does not separate speech from expression at 3 samples per second, because a laugh moves the mouth as much as a word does. `mouthFunnel` and `mouthPucker` play no part: `mouthFunnel` never passed 0.10 on either isolated clip.
+- **Open question, brow down:** a scowl with narrowed eyes can still outrank a smile, because `browDown` rarely moves on some people and then sits on the spread floor. Proposed, not built: count `browDown` only as far as the eyes are open, from full at the resting blink level to nothing at the blink limit.
 
 ### Peaks and variety
 
@@ -240,7 +243,7 @@ Version 1 is done when all of these hold across three real files: a Riverside is
 - [ ] For the Riverside file, each saved frame matches the video at its stated timestamp when checked in a player.
 - [ ] For the couch file, each person has their own folder, `people.jpg` is correct, and no pick shows the wrong person as its subject.
 - [ ] `--no-vlm` completes with no network access.
-- [ ] Unit tests cover the rejection rules, relaxation, baseline scoring, time-gap rule, tracklet linking, and JSON validation, using saved records and no video.
+- [ ] Unit tests cover the rejection rules, relaxation, baseline scoring, time-gap rule, tracklet linking, and JSON validation, using made-up records in the cache format and no video. No real person's measurements go in the repo.
 
 The quality test is a human one, per person: the user picks their own top 10 from the contact sheet of all candidates, and at least 6 of those appear in the tool's top 15. Below that, tune the weights and the vision prompt before adding features.
 

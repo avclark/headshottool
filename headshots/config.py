@@ -74,11 +74,12 @@ class AnalysisConfig:
 
 @dataclass
 class RejectionConfig:
-    max_blink: float
+    blink_margin: float
+    blink_ceiling: float
     max_yaw: float
     max_pitch: float
     min_face_px: float
-    min_sharpness_percentile: float
+    min_sharpness_ratio: float
     relax_below: int
     relax_yaw_step: float
     relax_yaw_max: float
@@ -96,13 +97,15 @@ class FinalWeights:
 class ScoringConfig:
     min_live_range: float
     min_spread: float
-    shape_penalty: float
-    shape_start: float
-    shape_full: float
-    jaw_penalty: float
-    jaw_start: float
-    jaw_full: float
-    jaw_max_gap_s: float
+    talk_penalty: float
+    talk_start: float
+    talk_full: float
+    talk_window_s: float
+    talk_max_gap_s: float
+    open_start: float
+    open_full: float
+    lip_start: float
+    lip_full: float
     gaze_full: float
     weights: dict[str, float]  # by feature name, plus "other"
     final: FinalWeights

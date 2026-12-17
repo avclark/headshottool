@@ -45,7 +45,7 @@ def clean(track, cfg):
     """The same track with every rule satisfied, so a test can break one at a time."""
     r = cfg.rejection
     for side in ("Left", "Right"):
-        track.shape(f"eyeBlink{side}")[:] = r.max_blink / 2
+        track.shape(f"eyeBlink{side}")[:] = 0.2
     track.yaw[:] = 0
     track.pitch[:] = 0
     track.sharpness[:] = 100

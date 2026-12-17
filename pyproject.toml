@@ -26,3 +26,9 @@ headshots = "headshots.cli:main"
 
 [tool.setuptools]
 packages = ["headshots"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint.per-file-ignores]
+"tests/make_records.py" = ["SIM905"]  # a list of 52 names reads better as text

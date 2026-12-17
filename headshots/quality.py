@@ -25,6 +25,7 @@ class Rejection:
     reasons: dict[str, np.ndarray]  # rule -> mask of the records that fail it
     keep: np.ndarray
     yaw_limit: float
+    blink_limit: float
 
     def only(self, rule: str) -> int:
         """Records this rule alone rejects."""
@@ -32,22 +33,27 @@ class Rejection:
         return int((self.reasons[rule] & ~np.any(others, axis=0)).sum())
 
 
+def find_blink_limit(track: FaceTrack, cfg: RejectionConfig) -> float:
+    """People's open eyes read differently, so the limit follows the person's own
+    resting level, up to a ceiling."""
+    return min(float(np.median(track.blink)) + cfg.blink_margin, cfg.blink_ceiling)
+
+
 def reject(track: FaceTrack, cfg: RejectionConfig, yaw_limit: float) -> Rejection:
     width, height = track.frame_size
     x0, y0, x1, y1 = track.box.T
-    blurred = np.zeros(len(track), bool)
-    if len(track):
-        blurred = track.sharpness < np.percentile(track.sharpness, cfg.min_sharpness_percentile)
+    typical_sharpness = np.median(track.sharpness)
+    blink_limit = find_blink_limit(track, cfg)
     reasons = {
-        "blink": track.blink > cfg.max_blink,
+        "blink": track.blink > blink_limit,
         "yaw": np.abs(track.yaw) > yaw_limit,
         "pitch": np.abs(track.pitch) > cfg.max_pitch,
         "too small": track.height < cfg.min_face_px,
-        "blur": blurred,
+        "blur": track.sharpness < cfg.min_sharpness_ratio * typical_sharpness,
         "cut off": (x0 <= 0) | (y0 <= 0) | (x1 >= width) | (y1 >= height),
         "covered": track.covered,
     }
-    return Rejection(reasons, ~np.any(list(reasons.values()), axis=0), yaw_limit)
+    return Rejection(reasons, ~np.any(list(reasons.values()), axis=0), yaw_limit, blink_limit)
 
 
 def reject_with_relaxation(track: FaceTrack, cfg: RejectionConfig, count: int) -> Rejection:

@@ -68,14 +68,15 @@ def report(
 ) -> str:
     lines = ["REJECTION (a frame can fail several rules)"]
     lines += rejection_lines(track, rejection)
-    lines += ["", f"final yaw limit: {rejection.yaw_limit:g} degrees", "", "DISTRIBUTION, all measured faces"]
+    lines += ["", f"final yaw limit: {rejection.yaw_limit:g} degrees",
+              f"blink limit: {rejection.blink_limit:.3f} (resting level {np.median(track.blink):.3f})", "", "DISTRIBUTION, all measured faces"]
     lines.append(f"{'percentile':<12}" + "".join(f"{p:>8}" for p in PERCENTILES))
     rows = {"yaw": track.yaw, "pitch": track.pitch, "blink": track.blink,
             "sharpness": track.sharpness, "face px": track.height}  # fmt: skip
     for name, values in rows.items():
         lines.append(f"{name:<12}" + "".join(f"{v:>8.2f}" for v in np.percentile(values, PERCENTILES)))
     lines += ["", f"EXCLUDED BLENDSHAPES (5th to 95th percentile range under {cfg.scoring.min_live_range:g})"]
-    lines.append(", ".join(scores.excluded) or "none")
+    lines.append(", ".join(scores.neutral.excluded) or "none")
     lines += ["", f"PEAKS ({len(peaks)}, highest first): smoothed score, local final score, main movements"]
     for i in peaks:
         lines.append(f"{clock(track.t[i])} {curve[i]:6.2f} {scores.final[i]:5.2f}  {_drivers(track, scores, i)}")
@@ -169,7 +170,7 @@ def _blink(path, info, decoder, cfg, track, rejection) -> None:
         left = [i for i in usable if i not in chosen]
         if left:
             chosen.append(min(left, key=lambda i: abs(track.blink[i] - target)))
-    tiles = []
+    tiles, colors = [], []
     for i in sorted(chosen, key=lambda i: track.blink[i]):
         frame = read_frame(info, cfg.decode, decoder, track.t[i])
         crop = None
@@ -179,25 +180,32 @@ def _blink(path, info, decoder, cfg, track, rejection) -> None:
             cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
             box = (int(cx - half), int(cy - half), int(cx + half), int(cy + half))
             crop = np.asarray(Image.fromarray(frame).crop(box).resize((d.crop_px, d.crop_px)))
-        verdict = "rejected" if track.blink[i] > cfg.rejection.max_blink else "kept"
-        tiles.append((crop, f"blink {track.blink[i]:.2f}", f"{clock(track.t[i])}  {verdict} now"))
-    _grid(path, tiles, (d.crop_px, d.crop_px), columns=4)
+        kept = track.blink[i] <= rejection.blink_limit
+        tiles.append((crop, f"blink {track.blink[i]:.2f}  {'kept' if kept else 'REJECTED'}", clock(track.t[i])))
+        colors.append("#2e7d32" if kept else "#c62828")
+    heading = (f"Cutoff {rejection.blink_limit:.3f} (resting level {np.median(track.blink):.3f}). "
+               "Green is kept, red is rejected.")  # fmt: skip
+    _grid(path, tiles, (d.crop_px, d.crop_px), 4, heading, colors)
 
 
-def _grid(path, tiles, size, columns) -> None:
-    """Images in rows, each with a title and a smaller second line underneath."""
+def _grid(path, tiles, size, columns, heading="", colors=()) -> None:
+    """Images in rows, each with a title and a smaller second line underneath, and
+    optionally a heading over all of them and a colored frame around each."""
     if not tiles:
         return
     w, h = size
-    bar = 46
+    bar, top = 46, 40 if heading else 0
     rows = -(-len(tiles) // columns)
-    sheet = Image.new("RGB", (columns * (w + 8) + 8, rows * (h + bar + 8) + 8), "white")
+    sheet = Image.new("RGB", (columns * (w + 8) + 8, top + rows * (h + bar + 8) + 8), "white")
     draw = ImageDraw.Draw(sheet)
     big, small = ImageFont.load_default(20), ImageFont.load_default(13)
+    draw.text((10, 10), heading, "black", big)
     for n, (image, title, detail) in enumerate(tiles):
-        x, y = 8 + n % columns * (w + 8), 8 + n // columns * (h + bar + 8)
+        x, y = 8 + n % columns * (w + 8), top + 8 + n // columns * (h + bar + 8)
         if image is not None:
             sheet.paste(Image.fromarray(image), (x, y))
+        if colors:
+            draw.rectangle((x - 3, y - 3, x + w + 2, y + h + 2), outline=colors[n], width=6)
         draw.text((x + 2, y + h + 2), title, "black", big)
         draw.text((x + 2, y + h + 27), detail, "#555555", small)
     sheet.save(path, quality=92)
