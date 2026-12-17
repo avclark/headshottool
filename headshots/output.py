@@ -1,6 +1,7 @@
 """Stage 8: full frames, crops, contact sheet, and picks.json."""
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .config import Config, OutputConfig
 from .decode import DecodeError, read_frame
 from .landmarks import Box
+from .looks import GAZES
 from .probe import VideoInfo
 from .refine import Candidate
 from .tracks import FaceTrack
@@ -22,18 +24,25 @@ def write_picks(
     replaced, not added to."""
     folder.mkdir(parents=True, exist_ok=True)
     _remove_earlier(folder)
-    entries, tiles = [], []
+    entries = []
+    groups: dict[str, list] = {}
     for n, pick in enumerate(picks, 1):
         frame = _read(info, decoder, cfg, pick.t)
         crop = head_and_shoulders(frame, tuple(pick.frame.box[0]), cfg.output.crop_padding)
-        name = f"{n:02d}_{timestamp(pick.t).replace(':', '-')}"
+        look, gaze = pick.look.name(0), pick.look.gaze_name[0]
+        name = f"{n:02d}_{timestamp(pick.t).replace(':', '-')}_{_slug(look)}_{_slug(gaze)}"
         files = {"frame": f"{name}.{cfg.run.format}", "crop": f"{name}_crop.{cfg.run.format}"}
         _save(folder / files["frame"], frame, cfg.output)
         _save(folder / files["crop"], crop, cfg.output)
         entries.append(_entry(n, pick, files, cfg.output.top_blendshapes))
-        tiles.append((crop, f"#{n}  {timestamp(pick.t)}"))
-    _save(folder / "contact_sheet.jpg", contact_sheet(tiles, cfg.output), cfg.output)
-    result = {"source": Path(info.path).name, "ranked_by": "local score", "picks": entries}
+        tile = (crop, f"#{n}  {timestamp(pick.t)}  {gaze}")
+        groups.setdefault(pick.look.title(0), []).append(tile)
+    sheet = grouped_sheet(sorted(groups.items()), cfg.output)
+    _save(folder / "contact_sheet.jpg", sheet, cfg.output)
+    chosen_by = {"selection": cfg.run.selection}
+    if cfg.run.selection == "variety":
+        chosen_by["variety_strength"] = cfg.run.variety_strength
+    result = {"source": Path(info.path).name, **chosen_by, **count_looks(picks), "picks": entries}
     (folder / "picks.json").write_text(json.dumps(result, indent=1) + "\n")
 
 
@@ -51,6 +60,33 @@ def write_candidates(
     _save(path, contact_sheet(tiles, cfg.output), cfg.output)
 
 
+def count_looks(picks: list[Candidate]) -> dict:
+    gazes = Counter(p.look.gaze_name[0] for p in picks)
+    return {
+        "distinct_looks": len({p.look.title(0) for p in picks}),
+        "distinct_expressions": len({p.look.expression[0] for p in picks}),
+        "gaze_counts": {g: gazes[g] for g in GAZES},
+    }
+
+
+def look_lines(picks: list[Candidate]) -> list[str]:
+    n = count_looks(picks)
+    expressions = Counter(p.look.expression[0] for p in picks).most_common()
+    hands = Counter(p.look.hand[0] for p in picks if p.look.hand[0]).most_common()
+    lines = [
+        f"Distinct looks   {n['distinct_looks']}",
+        f"Expressions      {len(expressions)}: " + ", ".join(f"{name} {c}" for name, c in expressions),
+        "Gaze             " + ", ".join(f"{name} {c}" for name, c in n["gaze_counts"].items()),
+    ]
+    if hands:
+        lines.append("Hands            " + ", ".join(f"{name} {c}" for name, c in hands))
+    return lines
+
+
+def _slug(text: str) -> str:
+    return text.replace(",", "").replace(" ", "-")
+
+
 def timestamp(t: float) -> str:
     s = int(t)
     return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
@@ -64,10 +100,10 @@ def head_and_shoulders(frame: np.ndarray, box: Box, padding: float) -> np.ndarra
                  max(0, round(x0 - dx)) : min(w, round(x1 + dx))]  # fmt: skip
 
 
-def contact_sheet(tiles: list[tuple[np.ndarray, str]], cfg: OutputConfig) -> np.ndarray:
+def contact_sheet(tiles: list[tuple[np.ndarray, str]], cfg: OutputConfig, columns: int = 0) -> np.ndarray:
     """Images fitted into equal tiles, with a line of text under each."""
     size, gap, bar = cfg.sheet_tile_px, 10, 34
-    columns = min(cfg.sheet_columns, len(tiles))
+    columns = columns or min(cfg.sheet_columns, len(tiles))
     rows = -(-len(tiles) // columns)
     sheet = Image.new("RGB", (columns * (size + gap) + gap, rows * (size + bar + gap) + gap), "white")
     draw = ImageDraw.Draw(sheet)
@@ -82,6 +118,41 @@ def contact_sheet(tiles: list[tuple[np.ndarray, str]], cfg: OutputConfig) -> np.
     return np.asarray(sheet)
 
 
+def grouped_sheet(groups: list[tuple[str, list]], cfg: OutputConfig) -> np.ndarray:
+    """Like contact_sheet, with each group under its own heading. Groups stand side by
+    side where they fit and are only split when wider than the sheet."""
+    size, gap, bar, head = cfg.sheet_tile_px, 10, 34, 44
+    columns = cfg.sheet_columns
+    blocks = [(title if k == 0 else f"{title} (more)", tiles[k : k + columns])
+              for title, tiles in groups for k in range(0, len(tiles), columns)]  # fmt: skip
+    rows: list[list] = [[]]
+    # Widest first fills the rows best; blocks of one width keep their order.
+    for block in sorted(blocks, key=lambda b: -len(b[1])):
+        fits = next((r for r in rows if sum(len(b[1]) for b in r) + len(block[1]) <= columns), None)
+        rows.append([block]) if fits is None else fits.append(block)
+    step = head + size + bar + gap
+    sheet = Image.new("RGB", (columns * (size + gap) + gap, len(rows) * step + gap), "white")
+    draw = ImageDraw.Draw(sheet)
+    for r, row in enumerate(rows):
+        column = 0
+        for title, tiles in row:
+            x, y, width = gap + column * (size + gap), gap + r * step, len(tiles) * (size + gap) - gap
+            draw.rectangle((x, y, x + width, y + head - 6), fill="#e3e8ef")
+            draw.text((x + 8, y + 5), title, "black", _fitting_font(title, width - 16, 26))
+            image = contact_sheet(tiles, cfg, len(tiles))[gap : gap + size + bar, gap:-gap]
+            sheet.paste(Image.fromarray(image), (x, y + head))
+            column += len(tiles)
+    return np.asarray(sheet)
+
+
+def _fitting_font(text: str, width: int, size: int):
+    font = ImageFont.load_default(size)
+    while size > 10 and font.getlength(text) > width:
+        size -= 1
+        font = ImageFont.load_default(size)
+    return font
+
+
 def top_movements(pick: Candidate, count: int) -> list[int]:
     order = np.argsort(-pick.contributions)[:count]
     return [int(i) for i in order if pick.contributions[i] > 0]
@@ -93,6 +164,11 @@ def _entry(rank: int, pick: Candidate, files: dict[str, str], count: int) -> dic
         "rank": rank,
         "timestamp": timestamp(pick.t),
         "seconds": round(pick.t, 6),
+        "look": pick.look.name(0),
+        "gaze": pick.look.gaze_name[0],
+        "expression": pick.look.expression[0],
+        "hand": pick.look.hand[0] or None,
+        "head": pick.look.head_name[0] or "straight",
         "files": files,
         "face_px": round(float(f.height[0])),
         "yaw": round(float(f.yaw[0]), 1),

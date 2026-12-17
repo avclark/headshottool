@@ -143,6 +143,13 @@ def talking_penalty(
     return cfg.talk_penalty * _ramp(motion, cfg.talk_start, cfg.talk_full) * opened * (1 - grin)
 
 
+def speech(track: FaceTrack, motion: np.ndarray, cfg: ScoringConfig) -> tuple[np.ndarray, np.ndarray]:
+    """How far the mouth is moving and how far it is open, each from 0 to 1, with the
+    limits of the talking penalty."""
+    jaw = track.shape("jawOpen")
+    return _ramp(motion, cfg.talk_start, cfg.talk_full), _ramp(jaw, cfg.open_start, cfg.open_full)
+
+
 def frontality(track: FaceTrack, cfg: ScoringConfig) -> np.ndarray:
     """Average of head pose and gaze, each 1 when straight at the camera."""
     pose = np.cos(np.radians(track.yaw)) * np.cos(np.radians(track.pitch))

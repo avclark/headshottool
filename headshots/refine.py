@@ -11,6 +11,7 @@ from .config import Config
 from .decode import stream_window
 from .grouping import closest_face
 from .landmarks import Box, FaceAnalyzer, iou
+from .looks import Looks
 from .probe import VideoInfo
 from .quality import Rejection, reject, sharpness
 from .scoring import Scores, combine, frontality, talking_penalty, within
@@ -28,6 +29,7 @@ class Candidate:
     frontality: float
     parts: dict[str, float]
     final: float = 0.0
+    look: Looks | None = None
 
     @property
     def t(self) -> float:
@@ -69,17 +71,16 @@ def _measure(t: float, rgb: np.ndarray, box: Box, cfg: Config, analyzer: FaceAna
     return FrameRecord(t, faces)
 
 
-def best_frame(
+def usable_frames(
     peak_t: float,
     box: Box,
     frames: list[FrameRecord],
     track: FaceTrack,
     rejection: Rejection,
-    scores: Scores,
     cfg: Config,
-) -> Candidate | None:
-    """The frame with the best mix of expression and sharpness, or None if every
-    one fails a rejection rule."""
+) -> tuple[FaceTrack, np.ndarray] | None:
+    """The person's face in every frame around a moment, and which of them pass the
+    rejection rules. None if not one does."""
     records, covered = [], []
     for frame in frames:
         if faces := [f for f in frame.faces if f.landmarks]:
@@ -94,9 +95,24 @@ def best_frame(
     usable = reject(window, cfg.rejection, rejection.yaw_limit, rejection.blink_limit).keep
     usable &= ~near_blink(window, rejection.blink_limit, cfg.refine.blink_guard_s)
     usable &= np.abs(window.t - peak_t) <= cfg.refine.window_s + 1e-3
-    if not usable.any():
-        return None
+    return (window, usable) if usable.any() else None
 
+
+def best_frame(
+    peak_t: float,
+    box: Box,
+    frames: list[FrameRecord],
+    track: FaceTrack,
+    rejection: Rejection,
+    scores: Scores,
+    cfg: Config,
+) -> Candidate | None:
+    """The frame with the best mix of expression and sharpness, or None if every
+    one fails a rejection rule."""
+    found = usable_frames(peak_t, box, frames, track, rejection, cfg)
+    if found is None:
+        return None
+    window, usable = found
     contributions = scores.neutral.contributions(window.blendshapes)
     motion = np.interp(window.t, track.t, scores.motion)
     penalty = talking_penalty(scores.neutral, window.blendshapes, motion, cfg.scoring)

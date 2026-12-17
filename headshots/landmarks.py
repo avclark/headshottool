@@ -95,7 +95,7 @@ class FaceAnalyzer:
                 for f in best for x, y, bw, bh in [f[:4]]]  # fmt: skip
 
     def _measure(self, rgb: np.ndarray, box: Box, score: float) -> Face:
-        crop, left, top = _square_crop(rgb, box, self._lm.crop_margin)
+        crop, left, top = square_crop(rgb, box, self._lm.crop_margin)
         side = crop.shape[0]
         result = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
         best = Face(box, score, None)
@@ -120,7 +120,7 @@ class FaceAnalyzer:
         return best
 
 
-def _square_crop(rgb: np.ndarray, box: Box, margin: float) -> tuple[np.ndarray, int, int]:
+def square_crop(rgb: np.ndarray, box: Box, margin: float) -> tuple[np.ndarray, int, int]:
     """Square around the box, black where it leaves the image. Returns the crop
     and the position of its top-left corner in the image."""
     h, w = rgb.shape[:2]

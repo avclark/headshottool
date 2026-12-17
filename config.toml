@@ -3,11 +3,15 @@
 
 [run]
 out = "./headshots_out"     # relative to where the command is run
-count = 15                  # final headshots per person
+count = 24                  # final headshots per person
+selection = "variety"       # variety: as many different looks as the video has
+                            # score: the highest expressiveness scores, as in baseline-v1
+variety_strength = 0.5      # variety only, 0 to 1: how much a pick loses for looking like
+                            # one already chosen; 0 takes the best frames whatever they show
 people = 0                  # people per file; 0 means work it out
 fps = 3.0                   # frames analyzed per second of video
-candidates = 48             # moments per person refined at full resolution, and later
-                            # sent to the vision model
+candidates = 48             # score only: moments per person refined at full resolution, and
+                            # later sent to the vision model; see also [looks]
 format = "png"              # png or jpg
 
 [paths]
@@ -114,7 +118,7 @@ window_s = 0.5              # searched each side of a peak, at full resolution a
 blink_guard_s = 0.1         # frames this close to a closed eye are part of the blink
 region_margin = 1.0         # searched around the face, as a share of it on every side
 
-# Moments are sorted into groups of similar expressions. Candidates are taken from the
+# For selection = "score". Moments are sorted into groups of similar expressions. Candidates are taken from the
 # groups in turn, final picks in order of score.
 [variety]
 clusters = 6
@@ -122,10 +126,100 @@ always_top = 4              # candidates: the best this many are taken whatever 
 max_group_share = 0.334     # final picks: one group gets at most this share of them
 seed = 0                    # makes the grouping repeatable
 
+# For selection = "variety", and for the names of looks in either mode.
+[looks]
+candidates = 96             # moments refined at full resolution; more than for score, because
+                            # hands are only looked for in these
+max_per_look = 3            # picks with the same expression, hand, head angle, and gaze
+min_face_score = 0.89       # detector confidence; below this something hides part of the face,
+                            # such as a sheet of paper; a hand at the chin or mouth stays above
+max_talking = 0.5           # mouth movement times openness, 0 to 1, above which a mouth is
+                            # mid-word and the frame is rejected
+lively_start = 0.5          # smile or raised brows, above neutral, that start to excuse a moving
+lively_full = 1.0           # open mouth, and that excuse it fully: excited, not mid-word
+lively_lip = 0.06           # mouthUpperUp such a smile needs; speech leaves the upper lip down
+eyes_full = 0.6             # eyes count as fully open from here up; 0 is the blink limit, 1
+                            # the person's resting level
+# Gaze, in degrees from the camera
+eye_degrees = 30.0          # how far the eyes turn when an eyeLook reading is 1
+camera_percentile = 80.0    # of the vertical gaze; taken as the height of the lens, because
+                            # people look at it or at a screen below it
+gaze_side = 12.0
+gaze_up = 10.0
+gaze_down = 9.0
+# Head angle, in degrees from the person's usual position
+head_turned = 12.0
+head_tilted = 9.0
+chin_up = 9.0
+chin_down = 7.0
+# Expression names. Levels from 0 to 1; smile, brow_up, brow_down, and lips_pressed are
+# above the person's own neutral face
+smile = 0.35
+teeth = 0.1                 # mouthUpperUp that makes a smile a big one
+mouth_open = 0.15           # jawOpen
+laugh_open = 0.3            # jawOpen that makes a big smile a laugh, and raised brows surprise
+brow_up = 0.35
+brow_uneven = 0.35          # one brow higher than the other, beyond the usual difference
+brow_down = 0.4
+lips_pressed = 0.3
+no_smile = 0.15             # serious: mouthSmile at or below this, and the brows lowered or
+stern = 0.15                # the lips pressed by this much; a resting face without is calm
+# How far apart two frames must be in one part alone to count as entirely different
+expression_scale = 0.9
+gaze_scale = 30.0           # degrees
+head_scale = 30.0           # degrees
+hand_difference = 0.7       # added when one has a hand on the face and the other does not
+
+# What makes a frame good whatever it shows
+[looks.quality]
+sharpness = 0.15
+eyes = 0.25
+mouth = 0.3                 # lips at rest or grinning, not in running speech
+expression = 0.2            # how clearly it shows its own expression, compared only with
+                            # other frames that have the same one
+face_size = 0.1
+
+# How much each feature counts when two expressions are compared
+[looks.weights]
+mouthSmile = 1.0
+mouthUpperUp = 1.2
+jawOpen = 1.2
+browInnerUp = 0.7
+browOuterUp = 0.7
+browDown = 0.7              # only as far as the eyes are open
+mouthPress = 0.7
+mouthRollLower = 0.7
+mouthShrugLower = 0.7
+mouthPucker = 0.7
+eyeSquint = 0.5
+eyeWide = 1.0
+other = 0.2
+_neutral = 0.0
+eyeBlink = 0.0
+eyeLookUp = 0.0             # gaze is compared on its own
+eyeLookDown = 0.0
+eyeLookIn = 0.0
+eyeLookOut = 0.0
+
+# Run on candidate frames only. Distances are shares of the face box.
+[hands]
+model_url = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+model_sha256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+min_confidence = 0.4
+region_margin = 0.7         # of the face height, searched on every side
+parallel_reads = 4
+min_palm = 0.25             # palm length; the model sees smaller "hands" in mouths and noses
+touch = 0.06                # a point this close to the face touches it
+near = 0.3                  # a hand this close, without touching, is raised
+temple_above = 0.38         # height of the highest touching point: temple or forehead
+chin_below = 0.78           # average height of the touching points
+mouth_above = 0.6           # a chin hand reaches no higher than this
+side = 0.25                 # outer share of the face on each side: temple and cheek
+
 [output]
 crop_padding = 0.6          # around the face box, as a share of it on every side
 jpg_quality = 95
-sheet_columns = 5
+sheet_columns = 6
 sheet_tile_px = 420
 top_blendshapes = 5         # listed per pick in picks.json
 soft_face_px = 300          # warn when the typical face is shorter than this

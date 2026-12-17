@@ -6,6 +6,7 @@ Cache layout, one folder per source file (keyed on path, size, modified time):
     analysis-<hash>.json   settings, blendshape names, timing, complete flag
     analysis-<hash>.jsonl  one line per analyzed frame, appended as it is made
     windows-<hash>.jsonl   one line per moment measured at full resolution
+    hands-<hash>.json      hand gesture per candidate frame
 
 <hash> covers the settings that change the stored result, so editing a later
 threshold never invalidates it and changing --fps does not mix two samplings.
@@ -85,8 +86,10 @@ class FaceTrack:
     sharpness: np.ndarray
     yaw: np.ndarray
     pitch: np.ndarray
+    roll: np.ndarray
     blendshapes: np.ndarray  # (n, 52)
     covered: np.ndarray  # overlaps another measured face in the same frame
+    score: np.ndarray  # detector confidence; drops when something hides part of the face
 
     @classmethod
     def build(
@@ -105,10 +108,12 @@ class FaceTrack:
             sharpness=np.array([r.sharpness for r in records]),
             yaw=np.array([r.landmarks.yaw for r in records]),
             pitch=np.array([r.landmarks.pitch for r in records]),
+            roll=np.array([r.landmarks.roll for r in records]),
             blendshapes=np.array([r.landmarks.blendshapes for r in records]).reshape(
                 -1, len(blendshape_names)
             ),
             covered=np.array(covered, dtype=bool),
+            score=np.array([r.score for r in records]),
         )
 
     def __len__(self) -> int:
@@ -117,7 +122,7 @@ class FaceTrack:
     def only(self, i: int) -> "FaceTrack":
         """Just record i."""
         arrays = {name: getattr(self, name)[i : i + 1] for name in
-                  ("t", "box", "sharpness", "yaw", "pitch", "blendshapes", "covered")}  # fmt: skip
+                  ("t", "box", "sharpness", "yaw", "pitch", "roll", "blendshapes", "covered", "score")}  # fmt: skip
         return replace(self, **arrays)
 
     @property
@@ -176,6 +181,9 @@ class SourceCache:
 
     def windows(self, settings: dict) -> "WindowCache":
         return WindowCache(self.dir / f"windows-{_digest(settings)}.jsonl")
+
+    def gestures(self, settings: dict) -> "GestureCache":
+        return GestureCache(self.dir / f"hands-{_digest(settings)}.json")
 
     def analysis(self, settings: dict) -> "AnalysisCache":
         return AnalysisCache(self.dir / f"analysis-{_digest(settings)}", settings)
@@ -242,3 +250,20 @@ class WindowCache:
         tmp = self._path.with_suffix(".tmp")
         tmp.write_bytes(b"".join(self._lines.values()))
         tmp.replace(self._path)
+
+
+class GestureCache:
+    """Hand gesture per frame that was looked at, by timestamp."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._found: dict[str, str] = json.loads(path.read_text()) if path.exists() else {}
+
+    def get(self, t: float) -> str | None:
+        return self._found.get(f"{t:.6f}")
+
+    def put(self, t: float, gesture: str) -> None:
+        self._found[f"{t:.6f}"] = gesture
+
+    def save(self) -> None:
+        _write_json(self._path, self._found)

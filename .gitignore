@@ -12,6 +12,7 @@ samples/
 
 # Tool output and caches
 headshots_out/
+compare_full/
 picks/
 *.cache
 .cache/

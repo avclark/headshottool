@@ -20,6 +20,8 @@ class RunConfig:
     fps: float
     candidates: int
     format: str
+    selection: str
+    variety_strength: float
 
 
 @dataclass
@@ -133,6 +135,68 @@ class VarietyConfig:
 
 
 @dataclass
+class QualityWeights:
+    sharpness: float
+    eyes: float
+    mouth: float
+    expression: float
+    face_size: float
+
+
+@dataclass
+class LooksConfig:
+    candidates: int
+    max_per_look: int
+    min_face_score: float
+    max_talking: float
+    lively_start: float
+    lively_full: float
+    lively_lip: float
+    eyes_full: float
+    eye_degrees: float
+    camera_percentile: float
+    gaze_side: float
+    gaze_up: float
+    gaze_down: float
+    head_turned: float
+    head_tilted: float
+    chin_up: float
+    chin_down: float
+    smile: float
+    teeth: float
+    mouth_open: float
+    laugh_open: float
+    brow_up: float
+    brow_uneven: float
+    brow_down: float
+    lips_pressed: float
+    no_smile: float
+    stern: float
+    expression_scale: float
+    gaze_scale: float
+    head_scale: float
+    hand_difference: float
+    quality: QualityWeights
+    weights: dict[str, float]  # by feature name, plus "other"
+
+
+@dataclass
+class HandsConfig:
+    model_url: str
+    model_sha256: str
+    min_confidence: float
+    region_margin: float
+    parallel_reads: int
+    min_palm: float
+    touch: float
+    near: float
+    temple_above: float
+    chin_below: float
+    mouth_above: float
+    side: float
+
+
+@dataclass
 class OutputConfig:
     crop_padding: float
     jpg_quality: int
@@ -169,6 +233,8 @@ class Config:
     peaks: PeaksConfig
     refine: RefineConfig
     variety: VarietyConfig
+    looks: LooksConfig
+    hands: HandsConfig
     output: OutputConfig
     debug: DebugConfig
     root: Path
@@ -193,8 +259,13 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     sections = {f.name: f.type for f in fields(Config) if f.name != "root"}
     _check_keys(path, "section", set(data), set(sections))
     loaded = {name: _load(path, name, cls, data[name]) for name, cls in sections.items()}
-    if "other" not in loaded["scoring"].weights:
-        raise ConfigError(f"{path}: missing key in [scoring.weights]: other")
+    for name in ("scoring", "looks"):
+        if "other" not in loaded[name].weights:
+            raise ConfigError(f"{path}: missing key in [{name}.weights]: other")
+    if loaded["run"].selection not in ("variety", "score"):
+        raise ConfigError(f"{path}: selection must be variety or score")
+    if not 0 <= loaded["run"].variety_strength <= 1:
+        raise ConfigError(f"{path}: variety_strength must be from 0 to 1")
     if loaded["decode"].decoder not in ("auto", "software", "videotoolbox"):
         raise ConfigError(f"{path}: decoder must be auto, software, or videotoolbox")
     return Config(root=path.parent, **loaded)

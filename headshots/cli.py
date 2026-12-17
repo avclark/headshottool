@@ -30,9 +30,16 @@ def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
                    help="people in the file (default: work it out)")  # fmt: skip
     p.add_argument("--fps", type=_positive_float, default=run.fps,
                    help=f"frames analyzed per second of video (default {run.fps:g})")  # fmt: skip
+    p.add_argument("--selection", choices=("variety", "score"), default=run.selection,
+                   help="variety: as many different looks as possible; score: the most "
+                   f"expressive moments (default {run.selection})")  # fmt: skip
+    p.add_argument("--variety-strength", type=_share, default=run.variety_strength, metavar="0-1",
+                   help="how strongly variety avoids looks already chosen "
+                   f"(default {run.variety_strength:g})")  # fmt: skip
     p.add_argument("--no-vlm", action="store_true", help="rank with local scores only (the only ranking so far)")
-    p.add_argument("--candidates", type=_positive_int, default=run.candidates,
-                   help=f"moments per person refined at full resolution (default {run.candidates})")  # fmt: skip
+    p.add_argument("--candidates", type=_positive_int,
+                   help="moments per person refined at full resolution "
+                   f"(default {cfg.looks.candidates} for variety, {run.candidates} for score)")  # fmt: skip
     p.add_argument("--format", choices=("png", "jpg"), default=run.format,
                    help=f"image format (default {run.format})")  # fmt: skip
     p.add_argument("--debug", action="store_true", 
@@ -52,6 +59,12 @@ def _positive_float(s: str) -> float:
     return v
 
 
+def _share(s: str) -> float:
+    if not 0 <= (v := float(s)) <= 1:
+        raise argparse.ArgumentTypeError("must be from 0 to 1")
+    return v
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config()
@@ -59,7 +72,9 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(str(e))
     args = parse_args(cfg, argv)
     cfg.run.fps, cfg.run.count, cfg.run.out = args.fps, args.count, args.out
-    cfg.run.candidates, cfg.run.format = max(args.candidates, args.count), args.format
+    cfg.run.selection, cfg.run.variety_strength = args.selection, args.variety_strength
+    usual = cfg.looks.candidates if args.selection == "variety" else cfg.run.candidates
+    cfg.run.candidates, cfg.run.format = max(args.candidates or usual, args.count), args.format
     if missing := missing_tools():
         return _fail(f"{' and '.join(missing)} not found. Install with: brew install ffmpeg")
 
@@ -181,7 +196,8 @@ def process(
         print(f"  WARNING: --people {people} was given, but {seen} seen together")
     if (people or seen) == 1:
         windows = cache.windows({"faces": faces, "refine": asdict(cfg.refine)})
-        pick_headshots(video, info, decoder, cfg, analysis, windows, debug, no_vlm, analyzer)
+        gestures = cache.gestures({"faces": faces, "refine": asdict(cfg.refine), "hands": asdict(cfg.hands)})
+        pick_headshots(video, info, decoder, cfg, analysis, windows, debug, no_vlm, analyzer, gestures)
     else:
         print("  No picks: files with several people need grouping (build step 4)")
     print(f"  Elapsed          {time.perf_counter() - started:.1f}s"
@@ -189,18 +205,20 @@ def process(
 
 
 def pick_headshots(
-    video: Path, info, decoder: str, cfg: Config, analysis, windows, debug: bool, no_vlm: bool, analyzer
-) -> None:
+    video: Path, info, decoder: str, cfg: Config, analysis, windows, debug: bool, no_vlm: bool, analyzer,
+    gestures=None,
+) -> None:  # fmt: skip
     """Stages 4 to 8 for a file with one person."""
     import numpy as np
 
     from .debug import rejection_lines, write_debug
     from .grouping import isolated_track
-    from .output import write_candidates, write_picks
+    from .output import look_lines, write_candidates, write_picks
     from .quality import reject_with_relaxation
     from .refine import best_frame, measure_windows, rank, sharp_enough
     from .scoring import score
     from .selection import diversify, find_peaks, flattest, pick_final, usable_curve
+    from .variety import add_hands, best_like, build_pool, candidate_moments, pick_varied, rate
 
     folder = Path(cfg.run.out) / video.stem
     track = isolated_track(
@@ -222,18 +240,32 @@ def pick_headshots(
     scores = score(track, rejection.keep, cfg.scoring)
     curve = usable_curve(track.t, scores.expressiveness, rejection.keep, cfg.peaks.smooth_s)
     peaks = find_peaks(track.t, curve, cfg.peaks.min_gap_s)
-    print(f"  Peaks            {len(peaks)}, at least {cfg.peaks.min_gap_s:g}s apart")
-
-    # Group by the channels that count, not by where the person looks.
-    counted = scores.neutral.weights > 0
-    chosen = diversify(track.t[peaks], curve[peaks], track.blendshapes[peaks][:, counted],
-                       cfg.run.candidates, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
-    moments = [(float(track.t[i]), tuple(track.box[i])) for i in sorted(peaks[chosen])]
+    pool = build_pool(track, rejection, scores, cfg)
+    varied = cfg.run.selection == "variety"
+    if varied:
+        print(f"  Usable frames    {pool.usable.sum()}, after leaving out "
+              f"{rejection.keep.sum() - pool.usable.sum()} with a mid-word mouth or something in front of the face")  # fmt: skip
+        if not pool.usable.any():
+            print("  No picks: every frame left was mid-word or hidden")
+            return
+        starts = sorted(candidate_moments(pool, cfg.run.candidates, cfg.peaks.min_gap_s, cfg))
+    else:
+        print(f"  Peaks            {len(peaks)}, at least {cfg.peaks.min_gap_s:g}s apart")
+        # Group by the channels that count, not by where the person looks.
+        counted = scores.neutral.weights > 0
+        chosen = diversify(track.t[peaks], curve[peaks], track.blendshapes[peaks][:, counted],
+                           cfg.run.candidates, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
+        starts = sorted(peaks[chosen])
+    moments = [(float(track.t[i]), tuple(track.box[i])) for i in starts]
     measured = tqdm(
         measure_windows(moments, info, cfg, decoder, analyzer, windows),
         total=len(moments), desc="  refining", leave=False,
     )  # fmt: skip
-    found = [best_frame(*window, track, rejection, scores, cfg) for window in measured]
+    if varied:
+        found = [best_like(i, box, frames, pool, rejection, cfg)
+                 for i, (_, box, frames) in zip(starts, measured, strict=True)]  # fmt: skip
+    else:
+        found = [best_frame(*window, track, rejection, scores, cfg) for window in measured]
     with_frame = [c for c in found if c]
     lost = len(found) - len(with_frame)
     candidates = sharp_enough(with_frame, cfg.rejection.min_sharpness_ratio) if with_frame else []
@@ -244,17 +276,30 @@ def pick_headshots(
     if not candidates:
         print("  No picks: no candidate had a usable frame at full resolution")
         return
-    rank(candidates, track, rejection, scores, cfg)
-    final = np.array([c.final for c in candidates])
-    shapes = np.array([c.frame.blendshapes[0, counted] for c in candidates])
-    picked = pick_final(np.array([c.t for c in candidates]), final, shapes,
-                        cfg.run.count, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
-    picks = [candidates[i] for i in picked]
+    if varied:
+        rate(candidates, pool, cfg)
+        if gestures is not None:
+            add_hands(candidates, info, decoder, cfg, gestures)
+        picks = pick_varied(candidates, cfg.run.count, cfg.peaks.min_gap_s, cfg)
+    else:
+        rank(candidates, track, rejection, scores, cfg)
+        final = np.array([c.final for c in candidates])
+        shapes = np.array([c.frame.blendshapes[0, counted] for c in candidates])
+        picked = pick_final(np.array([c.t for c in candidates]), final, shapes,
+                            cfg.run.count, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
+        picks = [candidates[i] for i in picked]
+        for pick in picks:  # only to name them
+            pick.look = pool.space.describe(pick.frame)
+        if gestures is not None:
+            add_hands(picks, info, decoder, cfg, gestures)
     write_picks(folder, info, decoder, cfg, picks)
-    print(f"  Picks            {len(picks)}, ranked by local score, in {folder}")
+    print(f"  Picks            {len(picks)}, selected for {cfg.run.selection}, in {folder}")
     if len(picks) < cfg.run.count:
+        limit = f", with no more than {cfg.looks.max_per_look} of one look" if varied else ""
         print(f"  WARNING: {cfg.run.count} were asked for, but only {len(picks)} usable moments are "
-              f"at least {cfg.peaks.min_gap_s:g}s apart")  # fmt: skip
+              f"at least {cfg.peaks.min_gap_s:g}s apart{limit}")  # fmt: skip
+    for line in look_lines(picks):
+        print(f"  {line}")
     if not no_vlm:
         print("  Note: vision-model ranking is not built yet (step 5), same result as --no-vlm")
     print(f"  Contact sheet    {folder / 'contact_sheet.jpg'}")
