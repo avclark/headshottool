@@ -118,6 +118,31 @@ class PeaksConfig:
 
 
 @dataclass
+class RefineConfig:
+    window_s: float
+    blink_guard_s: float
+    region_margin: float
+
+
+@dataclass
+class VarietyConfig:
+    clusters: int
+    always_top: int
+    max_group_share: float
+    seed: int
+
+
+@dataclass
+class OutputConfig:
+    crop_padding: float
+    jpg_quality: int
+    sheet_columns: int
+    sheet_tile_px: int
+    top_blendshapes: int
+    soft_face_px: int
+
+
+@dataclass
 class DebugConfig:
     peaks: int
     neutral: int
@@ -142,6 +167,9 @@ class Config:
     rejection: RejectionConfig
     scoring: ScoringConfig
     peaks: PeaksConfig
+    refine: RefineConfig
+    variety: VarietyConfig
+    output: OutputConfig
     debug: DebugConfig
     root: Path
 

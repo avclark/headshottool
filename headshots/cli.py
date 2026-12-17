@@ -19,8 +19,8 @@ def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="headshots",
         description="Pick the best headshot frames of each person in one or more videos.",
-        epilog="Build step 2: the tool analyzes files and scores isolated ones. It does not write "
-        "picks yet, so options marked [later] are accepted but have no effect.",
+        epilog="Build step 3: picks are written for files with one person and ranked by local "
+        "scores. Files with several people (step 4) and vision-model ranking (step 5) come later.",
     )
     p.add_argument("videos", nargs="+", type=Path, metavar="video")
     p.add_argument("--out", default=run.out, help=f"output folder (default {run.out})")
@@ -30,12 +30,13 @@ def parse_args(cfg: Config, argv: list[str] | None) -> argparse.Namespace:
                    help="people in the file (default: work it out)")  # fmt: skip
     p.add_argument("--fps", type=_positive_float, default=run.fps,
                    help=f"frames analyzed per second of video (default {run.fps:g})")  # fmt: skip
-    p.add_argument("--no-vlm", action="store_true", help="[later] rank with local scores only")
+    p.add_argument("--no-vlm", action="store_true", help="rank with local scores only (the only ranking so far)")
     p.add_argument("--candidates", type=_positive_int, default=run.candidates,
-                   help=f"[later] candidates sent to the vision model (default {run.candidates})")  # fmt: skip
+                   help=f"moments per person refined at full resolution (default {run.candidates})")  # fmt: skip
     p.add_argument("--format", choices=("png", "jpg"), default=run.format,
-                   help=f"[later] image format (default {run.format})")  # fmt: skip
-    p.add_argument("--debug", action="store_true", help="write the expressiveness curve, peak frames, blink samples, and rejection counts")
+                   help=f"image format (default {run.format})")  # fmt: skip
+    p.add_argument("--debug", action="store_true", 
+                   help="write the expressiveness curve, peak frames, candidates, and rejection counts")
     return p.parse_args(argv)
 
 
@@ -58,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(str(e))
     args = parse_args(cfg, argv)
     cfg.run.fps, cfg.run.count, cfg.run.out = args.fps, args.count, args.out
+    cfg.run.candidates, cfg.run.format = max(args.candidates, args.count), args.format
     if missing := missing_tools():
         return _fail(f"{' and '.join(missing)} not found. Install with: brew install ffmpeg")
 
@@ -71,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         with FaceAnalyzer(cfg) as analyzer:
             for video in args.videos:
                 try:
-                    process(video, cfg, args.people, args.debug, analyzer)
+                    process(video, cfg, args.people, args.debug, args.no_vlm, analyzer)
                 except (OSError, ProbeError, DecodeError) as e:
                     _fail(f"{video}: {e}")
                     failed += 1
@@ -88,7 +90,9 @@ def _fail(message: str) -> int:
     return 1
 
 
-def process(video: Path, cfg: Config, people: int | None, debug: bool, analyzer) -> None:
+def process(
+    video: Path, cfg: Config, people: int | None, debug: bool, no_vlm: bool, analyzer
+) -> None:
     from .analyze import analyze
     from .probe import ProbeResult, VideoInfo, count_people, probe_faces, read_info
     from .tracks import SourceCache
@@ -167,8 +171,6 @@ def process(video: Path, cfg: Config, people: int | None, debug: bool, analyzer)
         ("Speed", (f"{meta.video_s / meta.elapsed_s:.1f}x real time; limited by {bottleneck} "
                   f"(waiting on decode {meta.decode_wait_s:.0f}s, faces {meta.faces_s:.0f}s, "
                   f"other {other:.0f}s)")),
-        ("Elapsed", f"{time.perf_counter() - started:.1f}s"
-                    + (" (analysis read from cache)" if cached else "")),
     ]  # fmt: skip
     print(f"\n{video.name}")
     for label, value in rows:
@@ -178,45 +180,92 @@ def process(video: Path, cfg: Config, people: int | None, debug: bool, analyzer)
     if people and people != seen:
         print(f"  WARNING: --people {people} was given, but {seen} seen together")
     if (people or seen) == 1:
-        score_track(video, info, decoder, cfg, analysis, debug)
+        windows = cache.windows({"faces": faces, "refine": asdict(cfg.refine)})
+        pick_headshots(video, info, decoder, cfg, analysis, windows, debug, no_vlm, analyzer)
     else:
-        print("  Not scored: files with several people need grouping (build step 4)")
-    print()
+        print("  No picks: files with several people need grouping (build step 4)")
+    print(f"  Elapsed          {time.perf_counter() - started:.1f}s"
+          + (" (analysis read from cache)" if cached else "") + "\n")  # fmt: skip
 
 
-def score_track(video: Path, info, decoder: str, cfg: Config, analysis, debug: bool) -> None:
-    """Stages 4 to 6 for an isolated file."""
+def pick_headshots(
+    video: Path, info, decoder: str, cfg: Config, analysis, windows, debug: bool, no_vlm: bool, analyzer
+) -> None:
+    """Stages 4 to 8 for a file with one person."""
+    import numpy as np
+
     from .debug import rejection_lines, write_debug
     from .grouping import isolated_track
+    from .output import write_candidates, write_picks
     from .quality import reject_with_relaxation
+    from .refine import best_frame, measure_windows, rank, sharp_enough
     from .scoring import score
-    from .selection import find_peaks, flattest, usable_curve
+    from .selection import diversify, find_peaks, flattest, pick_final, usable_curve
 
+    folder = Path(cfg.run.out) / video.stem
     track = isolated_track(
         analysis.frames(), analysis.meta.blendshape_names, (info.width, info.height)
     )
     if not len(track):
-        print("  Not scored: no face could be measured")
+        print("  No picks: no face could be measured")
         return
+    if (typical := np.median(track.height)) < cfg.output.soft_face_px:
+        print(f"  WARNING: the typical face is {typical:.0f} px tall, so headshots will look soft enlarged")
     rejection = reject_with_relaxation(track, cfg.rejection, cfg.run.count)
-    print(f"\n  Rejection, {len(track)} measured faces, yaw limit {rejection.yaw_limit:g} degrees")
+    print(f"\n  Rejection, {len(track)} measured faces, yaw limit {rejection.yaw_limit:g} degrees, "
+          f"blink limit {rejection.blink_limit:.3f}")  # fmt: skip
     for line in rejection_lines(track, rejection):
         print(f"    {line}")
     if not rejection.keep.any():
-        print("  Not scored: every frame was rejected")
+        print("  No picks: every frame was rejected")
         return
     scores = score(track, rejection.keep, cfg.scoring)
     curve = usable_curve(track.t, scores.expressiveness, rejection.keep, cfg.peaks.smooth_s)
     peaks = find_peaks(track.t, curve, cfg.peaks.min_gap_s)
     print(f"  Peaks            {len(peaks)}, at least {cfg.peaks.min_gap_s:g}s apart")
+
+    # Group by the channels that count, not by where the person looks.
+    counted = scores.neutral.weights > 0
+    chosen = diversify(track.t[peaks], curve[peaks], track.blendshapes[peaks][:, counted],
+                       cfg.run.candidates, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
+    moments = [(float(track.t[i]), tuple(track.box[i])) for i in sorted(peaks[chosen])]
+    measured = tqdm(
+        measure_windows(moments, info, cfg, decoder, analyzer, windows),
+        total=len(moments), desc="  refining", leave=False,
+    )  # fmt: skip
+    found = [best_frame(*window, track, rejection, scores, cfg) for window in measured]
+    with_frame = [c for c in found if c]
+    lost = len(found) - len(with_frame)
+    candidates = sharp_enough(with_frame, cfg.rejection.min_sharpness_ratio) if with_frame else []
+    blurred = len(with_frame) - len(candidates)
+    print(f"  Candidates       {len(candidates)} refined at full resolution"
+          + (f"; {lost} more had no usable frame, mostly blinks" if lost else "")
+          + (f"; {blurred} more were blurred" if blurred else ""))  # fmt: skip
+    if not candidates:
+        print("  No picks: no candidate had a usable frame at full resolution")
+        return
+    rank(candidates, track, rejection, scores, cfg)
+    final = np.array([c.final for c in candidates])
+    shapes = np.array([c.frame.blendshapes[0, counted] for c in candidates])
+    picked = pick_final(np.array([c.t for c in candidates]), final, shapes,
+                        cfg.run.count, cfg.peaks.min_gap_s, cfg.variety)  # fmt: skip
+    picks = [candidates[i] for i in picked]
+    write_picks(folder, info, decoder, cfg, picks)
+    print(f"  Picks            {len(picks)}, ranked by local score, in {folder}")
+    if len(picks) < cfg.run.count:
+        print(f"  WARNING: {cfg.run.count} were asked for, but only {len(picks)} usable moments are "
+              f"at least {cfg.peaks.min_gap_s:g}s apart")  # fmt: skip
+    if not no_vlm:
+        print("  Note: vision-model ranking is not built yet (step 5), same result as --no-vlm")
+    print(f"  Contact sheet    {folder / 'contact_sheet.jpg'}")
     if debug:
         d = cfg.debug
         neutral = flattest(track.t, curve, d.neutral_window_s, d.neutral_min_usable, d.neutral)
-        folder = Path(cfg.run.out) / video.stem / "debug"
         write_debug(
-            folder, info, decoder, cfg, track, rejection, scores, curve, peaks, neutral
+            folder / "debug", info, decoder, cfg, track, rejection, scores, curve, peaks, neutral
         )
-        print(f"  Debug files      {folder}")
+        write_candidates(folder / "debug" / "candidates.jpg", info, decoder, cfg, candidates, picks)
+        print(f"  Debug files      {folder / 'debug'}")
 
 
 def _why(cfg: Config, times: dict[str, float]) -> str:

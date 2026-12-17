@@ -155,7 +155,35 @@ def stream_frames(
         "-loglevel", "info", "-vf", filters,
         "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
     ]  # fmt: skip
+    yield from _timed_frames(cmd, width, height, seek)
 
+
+def stream_window(
+    info: "VideoInfo", cfg: DecodeConfig, decoder: str, start: float, end: float
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield (timestamp, RGB frame) for every frame from start to end, at full
+    resolution."""
+    seek = max(0, int(start))  # whole, for the same reason as above
+    low, high = start - seek - _SEEK_MARGIN_S, end - seek + _SEEK_MARGIN_S
+    filters = ",".join([
+        "settb=1/1000000",
+        f"select='between(t,{low:.6f},{high:.6f})'",
+        _to_rgb(info, cfg, info.width, info.height),
+        "showinfo=checksum=0",
+    ])  # fmt: skip
+    cmd = _input_args(info, decoder, seek)
+    at = cmd.index("-i")
+    cmd[at:at] = ["-t", f"{high + 0.1:.3f}"]  # stop reading soon after the last frame
+    cmd += ["-loglevel", "info", "-vf", filters,
+            "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]  # fmt: skip
+    yield from _timed_frames(cmd, info.width, info.height, seek)
+
+
+def _timed_frames(
+    cmd: list[str], width: int, height: int, seek: int
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Run ffmpeg and pair each raw frame on stdout with its timestamp, which the
+    showinfo filter prints to stderr."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     timestamps: queue.Queue[float | None] = queue.Queue()
     log: deque[str] = deque(maxlen=12)

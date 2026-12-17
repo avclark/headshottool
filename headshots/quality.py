@@ -39,11 +39,16 @@ def find_blink_limit(track: FaceTrack, cfg: RejectionConfig) -> float:
     return min(float(np.median(track.blink)) + cfg.blink_margin, cfg.blink_ceiling)
 
 
-def reject(track: FaceTrack, cfg: RejectionConfig, yaw_limit: float) -> Rejection:
+def reject(
+    track: FaceTrack, cfg: RejectionConfig, yaw_limit: float, blink_limit: float | None = None
+) -> Rejection:
+    """blink_limit is only given for a part of a track, whose own resting level
+    would mean nothing."""
     width, height = track.frame_size
     x0, y0, x1, y1 = track.box.T
     typical_sharpness = np.median(track.sharpness)
-    blink_limit = find_blink_limit(track, cfg)
+    if blink_limit is None:
+        blink_limit = find_blink_limit(track, cfg)
     reasons = {
         "blink": track.blink > blink_limit,
         "yaw": np.abs(track.yaw) > yaw_limit,

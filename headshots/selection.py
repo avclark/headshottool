@@ -1,7 +1,13 @@
-"""Stage 6: smoothing, peaks, and the flattest stretches. Works on timestamps, not
-sample counts, because samples are missing wherever a record was rejected."""
+"""Stage 6 and the variety part of stage 8: smoothing, peaks, the flattest
+stretches, and spreading a selection over different expressions. Works on
+timestamps, not sample counts, because samples are missing wherever a record was
+rejected."""
+
+from itertools import zip_longest
 
 import numpy as np
+
+from .config import VarietyConfig
 
 
 def smooth(t: np.ndarray, values: np.ndarray, window_s: float) -> np.ndarray:
@@ -52,3 +58,66 @@ def flattest(
         if len(chosen) < count and all(abs(t[i] - t[j]) >= window_s for j in chosen):
             chosen.append(int(i))
     return np.array(chosen, dtype=int)
+
+
+def diversify(
+    t: np.ndarray,
+    scores: np.ndarray,
+    shapes: np.ndarray,
+    count: int,
+    min_gap_s: float,
+    cfg: VarietyConfig,
+) -> list[int]:
+    """Up to count indices: the best few outright, then one from each group of
+    similar expressions in turn, best first, never two closer than min_gap_s."""
+    best = [int(i) for i in np.argsort(-scores, kind="stable")]
+    groups = cluster(shapes, cfg)
+    members = [[i for i in best if groups[i] == g] for g in dict.fromkeys(groups[i] for i in best)]
+    in_turn = [i for rank in zip_longest(*members) for i in rank if i is not None]
+    chosen: list[int] = []
+
+    def take(order: list[int], limit: int) -> None:
+        for i in order:
+            if len(chosen) >= limit:
+                return
+            if i not in chosen and all(abs(t[i] - t[j]) >= min_gap_s for j in chosen):
+                chosen.append(i)
+
+    take(best, min(count, cfg.always_top))
+    take(in_turn, count)
+    return chosen
+
+
+def pick_final(
+    t: np.ndarray,
+    scores: np.ndarray,
+    shapes: np.ndarray,
+    count: int,
+    min_gap_s: float,
+    cfg: VarietyConfig,
+) -> list[int]:
+    """Up to count indices, best first, never two closer than min_gap_s. A group of
+    similar expressions gets at most max_group_share of the places, unless that
+    would leave places empty."""
+    groups = cluster(shapes, cfg)
+    cap = max(1, int(count * cfg.max_group_share))
+    best = [int(i) for i in np.argsort(-scores, kind="stable")]
+    chosen: list[int] = []
+    for limit in (cap, count):
+        for i in best:
+            if (
+                len(chosen) < count
+                and i not in chosen
+                and sum(groups[j] == groups[i] for j in chosen) < limit
+                and all(abs(t[i] - t[j]) >= min_gap_s for j in chosen)
+            ):
+                chosen.append(i)
+    return sorted(chosen, key=lambda i: -scores[i])
+
+
+def cluster(shapes: np.ndarray, cfg: VarietyConfig) -> np.ndarray:
+    """Group number per row."""
+    from sklearn.cluster import KMeans  # slow to import
+
+    k = min(cfg.clusters, len(np.unique(shapes, axis=0)))
+    return KMeans(k, n_init=10, random_state=cfg.seed).fit_predict(shapes) if k > 1 else np.zeros(len(shapes))

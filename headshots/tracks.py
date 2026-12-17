@@ -5,6 +5,7 @@ Cache layout, one folder per source file (keyed on path, size, modified time):
     probe-<hash>.json      stage 1 result
     analysis-<hash>.json   settings, blendshape names, timing, complete flag
     analysis-<hash>.jsonl  one line per analyzed frame, appended as it is made
+    windows-<hash>.jsonl   one line per moment measured at full resolution
 
 <hash> covers the settings that change the stored result, so editing a later
 threshold never invalidates it and changing --fps does not mix two samplings.
@@ -13,7 +14,7 @@ threshold never invalidates it and changing --fps does not mix two samplings.
 import hashlib
 import json
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -41,7 +42,7 @@ class FrameRecord:
     t: float
     faces: list[FaceRecord]
 
-    def to_line(self) -> str:
+    def to_dict(self) -> dict:
         faces = [
             {
                 "box": [round(v, 1) for v in f.box],
@@ -53,11 +54,17 @@ class FrameRecord:
             for f in self.faces
             for lm in [f.landmarks]
         ]
-        return json.dumps({"t": round(self.t, 6), "faces": faces}, separators=(",", ":")) + "\n"
+        return {"t": round(self.t, 6), "faces": faces}
+
+    def to_line(self) -> str:
+        return json.dumps(self.to_dict(), separators=(",", ":")) + "\n"
 
     @classmethod
     def from_line(cls, line: str | bytes) -> "FrameRecord":
-        d = json.loads(line)
+        return cls.from_dict(json.loads(line))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FrameRecord":
         t = d["t"]
         faces = []
         for f in d["faces"]:
@@ -106,6 +113,12 @@ class FaceTrack:
 
     def __len__(self) -> int:
         return len(self.t)
+
+    def only(self, i: int) -> "FaceTrack":
+        """Just record i."""
+        arrays = {name: getattr(self, name)[i : i + 1] for name in
+                  ("t", "box", "sharpness", "yaw", "pitch", "blendshapes", "covered")}  # fmt: skip
+        return replace(self, **arrays)
 
     @property
     def height(self) -> np.ndarray:
@@ -161,6 +174,9 @@ class SourceCache:
     def save_probe(self, settings: dict, value: dict) -> None:
         _write_json(self.dir / f"probe-{_digest(settings)}.json", value)
 
+    def windows(self, settings: dict) -> "WindowCache":
+        return WindowCache(self.dir / f"windows-{_digest(settings)}.jsonl")
+
     def analysis(self, settings: dict) -> "AnalysisCache":
         return AnalysisCache(self.dir / f"analysis-{_digest(settings)}", settings)
 
@@ -200,3 +216,29 @@ class AnalysisCache:
 
     def open_for_append(self):
         return self._records_path.open("ab")
+
+
+class WindowCache:
+    """Full-rate measurements around single moments, so a run with other thresholds
+    does not decode the same second again."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._lines: dict[float, bytes] = {}
+        if path.exists():
+            for line in path.read_bytes().splitlines(keepends=True):
+                if line.endswith(b"\n"):  # otherwise cut short by a killed run
+                    self._lines[json.loads(line)["moment"]] = line
+
+    def get(self, t: float) -> list[FrameRecord] | None:
+        line = self._lines.get(round(t, 6))
+        return [FrameRecord.from_dict(d) for d in json.loads(line)["frames"]] if line else None
+
+    def put(self, t: float, frames: list[FrameRecord]) -> None:
+        value = {"moment": round(t, 6), "frames": [f.to_dict() for f in frames]}
+        line = (json.dumps(value, separators=(",", ":")) + "\n").encode()
+        self._lines[value["moment"]] = line
+        # Rewriting drops a half-written last line; the file is a few megabytes.
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_bytes(b"".join(self._lines.values()))
+        tmp.replace(self._path)

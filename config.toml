@@ -6,7 +6,8 @@ out = "./headshots_out"     # relative to where the command is run
 count = 15                  # final headshots per person
 people = 0                  # people per file; 0 means work it out
 fps = 3.0                   # frames analyzed per second of video
-candidates = 48             # candidates per person sent to the vision model
+candidates = 48             # moments per person refined at full resolution, and later
+                            # sent to the vision model
 format = "png"              # png or jpg
 
 [paths]
@@ -107,6 +108,27 @@ face_size = 0.10
 [peaks]
 smooth_s = 1.0              # averaging window for the expressiveness curve
 min_gap_s = 5.0             # between two peaks
+
+[refine]
+window_s = 0.5              # searched each side of a peak, at full resolution and frame rate
+blink_guard_s = 0.1         # frames this close to a closed eye are part of the blink
+region_margin = 1.0         # searched around the face, as a share of it on every side
+
+# Moments are sorted into groups of similar expressions. Candidates are taken from the
+# groups in turn, final picks in order of score.
+[variety]
+clusters = 6
+always_top = 4              # candidates: the best this many are taken whatever their group
+max_group_share = 0.334     # final picks: one group gets at most this share of them
+seed = 0                    # makes the grouping repeatable
+
+[output]
+crop_padding = 0.6          # around the face box, as a share of it on every side
+jpg_quality = 95
+sheet_columns = 5
+sheet_tile_px = 420
+top_blendshapes = 5         # listed per pick in picks.json
+soft_face_px = 300          # warn when the typical face is shorter than this
 
 [debug]
 peaks = 12                  # highest peaks shown in peaks.jpg

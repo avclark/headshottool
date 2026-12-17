@@ -5,7 +5,7 @@ from collections.abc import Iterable
 
 import numpy as np
 
-from .landmarks import iou
+from .landmarks import Box, iou
 from .tracks import FaceRecord, FaceTrack, FrameRecord
 
 
@@ -22,18 +22,27 @@ def isolated_track(
 
     records, covered = [], []
     for faces in per_frame:
-        best = min(faces, key=lambda r: _distance(r, usual)) if len(faces) > 1 else faces[0]
+        best = min(faces, key=lambda r: _distance(r, usual))
         records.append(best)
         covered.append(any(iou(best.box, r.box) > 0 for r in faces if r is not best))
     return FaceTrack.build(records, covered, blendshape_names, frame_size)
 
 
+def closest_face(faces: list[FaceRecord], box: Box) -> FaceRecord:
+    """The face nearest to a box in position and size."""
+    return min(faces, key=lambda r: _distance(r, _place_of(box)))
+
+
 def _place(r: FaceRecord) -> tuple[float, float, float]:
-    x0, y0, x1, y1 = r.box
+    return _place_of(r.box)
+
+
+def _place_of(box: Box) -> tuple[float, float, float]:
+    x0, y0, x1, y1 = box
     return (x0 + x1) / 2, (y0 + y1) / 2, y1 - y0
 
 
-def _distance(r: FaceRecord, usual: np.ndarray) -> float:
+def _distance(r: FaceRecord, usual: tuple[float, float, float] | np.ndarray) -> float:
     """In face heights: how far the center moved plus how much the size differs."""
     x, y, h = _place(r)
     ux, uy, uh = usual

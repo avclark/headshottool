@@ -40,7 +40,7 @@ headshots couch_episode.mp4 --people 2
 | `--people` | auto | Number of people in the file. Optional, but it makes grouping more reliable on shared-frame files |
 | `--fps` | 3 | Frames analyzed per second of video |
 | `--no-vlm` | off | Skip the vision-model ranking and use local scores only |
-| `--candidates` | 48 | Candidates per person sent to the vision model |
+| `--candidates` | 48 | Moments per person refined at full resolution, and later sent to the vision model. Never below `--count` |
 | `--format` | `png` | `png` or `jpg` |
 | `--debug` | off | Also write tuning images and numbers to `<out>/<file>/debug/`, see Debug output |
 
@@ -53,12 +53,14 @@ picks/
     01_00-31-12_crop.png         padded head-and-shoulders crop
     ...
     contact_sheet.jpg            all picks in a grid, with rank and timestamp
-    picks.json                   per pick: rank, timestamp, face size in pixels, local scores, top blendshapes, vision-model note
+    picks.json                   per pick: rank, timestamp, files, face size in pixels, pose, blink, local scores, top blendshapes, vision-model note
   couch_episode/                 shared-frame file: one folder per person
     people.jpg                   one labelled face per person, to tell the folders apart
     person_1/
     person_2/
 ```
+
+A re-run replaces the files listed in the folder's previous `picks.json` and touches nothing else there.
 
 File names start with the rank so the folder sorts best first, followed by the timestamp (hours-minutes-seconds) so the moment is easy to find in an editing timeline. The crop adds 60% padding around the face box and is clamped to the frame edges.
 
@@ -74,8 +76,8 @@ Eight stages run in order for each input file. The source is analyzed at reduced
 4. **Reject.** Drop records that fail a hard rule. Count rejections by reason, per track.
 5. **Baseline and score.** Compute each person's neutral face for this video, then score every surviving record by how far it departs from that neutral.
 6. **Find moments.** Smooth each track's score over time and take its local peaks, with a minimum time gap between peaks.
-7. **Refine at full resolution.** For each peak, seek to its timestamp in the source and decode about half a second each side at full resolution and full frame rate. Re-run detect, crop, landmark on the person's face region and keep the frame with the best combined sharpness and score. These short windows are the only full-resolution decoding in the run. Cache the chosen frames.
-8. **Diversify, rank, and write.** Cluster candidates by blendshape vector and pick across clusters. Rank with the vision model, or by local score with `--no-vlm`. Write the top `--count` per person.
+7. **Refine at full resolution.** Choose the `--candidates` moments (see Peaks and variety). For each, decode half a second each side at full resolution and full frame rate, find and measure the person's face in the region around it, apply the rejection rules again, and keep the frame with the best final score. See Refinement. These short windows, and the frames written out, are the only full-resolution decoding in the run. Cache the measurements, not the pixels: a saved frame is read again by its timestamp, and a re-run with other thresholds decodes no window twice.
+8. **Rank and write.** Rank with the vision model, or by local score with `--no-vlm`, limit how many picks one kind of expression can take, and write the top `--count` per person.
 
 Selection is always by rank, never by a pass/fail threshold on expressiveness. If a track has fewer usable frames than `--count`, return what exists and say so in the summary.
 
@@ -157,12 +159,27 @@ All rules apply per track. Sharpness is measured on the face crop: at analysis s
 
 - Smooth expressiveness with a window of about 1 second before peak finding. Rejected frames still count in the average of their neighbours, but cannot be peaks themselves. Otherwise a usable frame between two rejected ones is never smoothed, and one-frame blips win.
 - Minimum 5 seconds between candidates, so one long laugh yields one candidate.
-- Cluster candidate blendshape vectors with k-means, k near 6. Fill the candidate list round-robin across clusters, best score first within each cluster.
-- Always include the 4 highest-scoring frames regardless of cluster.
+- Cluster the peaks by blendshape vector with k-means, k of 6, using only the channels that carry weight, so gaze does not form groups. Fill the candidate list round-robin across clusters, best score first within each cluster.
+- Always include the 4 highest peaks as candidates, regardless of cluster.
+- Final picks under `--no-vlm` go in order of score. The refined candidates are clustered again, and one cluster gets at most a third of the places as long as others can fill them, the same rule the vision model's expression tags get. Round-robin was tried here and gave a third of the sheet to near-neutral faces.
+- The 5 second gap is checked again on the final picks, because refinement moves them.
+
+### Refinement
+
+At 3 samples per second a blink can start and end between two samples, so the eyes are checked again on every frame of the window.
+
+- The person's blink limit, yaw limit, pitch, size, and cut-off rules apply as in the sampled pass. Blur is judged against the window's own median, which catches motion blur.
+- Frames within 0.1 seconds of one past the blink limit are out too. The lids are already moving there. The window is decoded 0.1 seconds wider on each side so that a blink just outside it is seen.
+- Expression is measured against the same baseline and spread. Mouth movement is taken from the sampled pass, because its thresholds are for that spacing.
+- A candidate with no usable frame is dropped. So is one whose sharpness at full resolution is below 0.6 of the candidates' median.
+
+On the two isolated clips, 60 of 96 windows held a blink, and the check changed the chosen frame in 17. In 7 the frame would have been past the limit.
+
+The blink reading is not exact near the limit: moving the crop a few pixels around the same picture shifted it by up to 0.07.
 
 ### Local final score
 
-Used for ordering candidates and as the full ranking under `--no-vlm`: 55% expressiveness, 20% sharpness, 15% frontality (head pose and gaze), 10% face size relative to the track's largest. Each is scaled 0 to 1 within the track. The face-size term matters when framing changes during a file, so tighter shots win over wider ones of the same moment.
+Used for ordering candidates and as the full ranking under `--no-vlm`: 55% expressiveness, 20% sharpness, 15% frontality (head pose and gaze), 10% face size relative to the track's largest. Each is scaled 0 to 1 within the track. After refinement, sharpness is measured at full resolution and scaled against the candidates instead: the median candidate or sharper scores 1. Scaling it from worst to best punished good frames for differences nobody sees. The face-size term matters when framing changes during a file, so tighter shots win over wider ones of the same moment.
 
 ### Debug output
 
@@ -170,8 +187,9 @@ Used for ordering candidates and as the full ranking under `--no-vlm`: 55% expre
 
 - `curve.png`: smoothed expressiveness over time, with peaks marked and rejected stretches shaded.
 - `peaks.jpg`: the 12 highest peaks with timestamp, score, and main movements, then 6 frames from the flattest stretches for comparison.
-- `blink.jpg`: 16 faces with blink values from 0.2 to 0.6 that pass every other rule, for choosing the cutoff by eye.
+- `blink.jpg`: 16 faces with blink values from 0.2 to 0.6 that pass every other rule, framed green or red for kept or rejected.
 - `pose.png`: yaw and pitch histograms with the limits.
+- `candidates.jpg`: every refined candidate, best first, with the picks marked. This is the sheet for the human quality test.
 - `report.txt`: rejections by reason, distributions, excluded blendshapes, and every peak.
 
 ## Vision-model ranking
@@ -206,8 +224,9 @@ Python 3.11, packaged with a `pyproject.toml` that installs a `headshots` consol
 | `grouping.py` | Tracklets, face embeddings, clustering into people |
 | `tracks.py` | The `FaceTrack` and `FaceRecord` data classes and the on-disk cache |
 | `quality.py` | Rejection rules, automatic relaxation, sharpness |
-| `scoring.py` | Baseline, expressiveness, speech penalty, local final score |
-| `selection.py` | Peak finding, time-gap rule, full-resolution refinement, clustering, candidate list |
+| `scoring.py` | Baseline, expressiveness, talking penalty, local final score |
+| `selection.py` | Peak finding, time-gap rule, clustering, candidate list, final picks |
+| `refine.py` | Full-rate measurement around each candidate, blink re-check, choice of frame, final score |
 | `vlm_rank.py` | Vision-model requests, JSON validation, fallback |
 | `debug.py` | The `--debug` images and report |
 | `output.py` | Frame and crop writing, contact sheet, `people.jpg`, `picks.json` |

@@ -13,6 +13,7 @@ dependencies = [
     # would put two copies of cv2 in the same folder.
     "opencv-contrib-python",
     "numpy",
+    "scikit-learn",
     "tqdm",
     "Pillow",
     "matplotlib",
